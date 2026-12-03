@@ -57,7 +57,7 @@ Confirm the runner is **Idle** in the repository settings. For persistent operat
 
 ## Code review
 
-The repository configuration enables US English CodeRabbit reviews on ready pull requests. The organization installs the GitHub App with access to the SilverCraft repository. Verify the integration on a regular pull request. CodeRabbit offers free hosted reviews for public repositories under its open-source plan. [GitHub App](https://github.com/apps/coderabbitai) · [CodeRabbit pricing and open-source eligibility](https://www.coderabbit.ai/pricing)
+The repository configuration enables US English CodeRabbit reviews on ready pull requests. The organization installs the GitHub App with access to the SilverCraft repository. To verify automatic reviews, open a ready pull request against `main` and look for the CodeRabbit bot's review or check run. CodeRabbit offers free hosted reviews for public repositories under its open-source plan. [GitHub App](https://github.com/apps/coderabbitai) · [CodeRabbit pricing and open-source eligibility](https://www.coderabbit.ai/pricing)
 
 When repository rules are available, configure the default branch to require **Rust checks** and resolved review conversations. The maintainer makes the merge decision. Dependabot groups compatible Cargo updates monthly and separately checks action revisions. Each ecosystem can open one update pull request at a time.
 
