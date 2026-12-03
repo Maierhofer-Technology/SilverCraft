@@ -12,6 +12,7 @@ pub mod focus;
 mod identity_transaction;
 pub mod inquiry;
 pub mod transport;
+pub mod worker;
 
 /// Published identifier pair for the RPS 10M / PrimeFilm XAs USB bridge.
 pub const USB_ID: (u16, u16) = (0x05e3, 0x0144);

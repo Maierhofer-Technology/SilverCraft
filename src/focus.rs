@@ -7,7 +7,7 @@ use crate::{
     transport::{IdentifiedScanner, Transport},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FocusStatus {
     /// A newly advanced strip can report zero before focus has been set.
     pub current: u8,
@@ -28,7 +28,7 @@ impl FocusStatus {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FocusVerification {
     pub requested: u8,
     pub before_scan: FocusStatus,
