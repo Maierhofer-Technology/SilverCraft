@@ -1,52 +1,44 @@
 # SilverCraft
 
-SilverCraft is a private Rust and egui workbench for preserving film from older slide and negative scanners. The first target is the reflecta RPS 10M, followed by the Epson Perfection V850 Pro. SilverCraft is a working name.
+SilverCraft brings older film and slide scanners back into a modern workflow. It saves the original 16-bit RGB transmission samples as TIFF so you can develop the negative in LightCraft or another editor. The preview can show a positive proof while the archive retains the scanner samples.
 
-SilverCraft 0.1.0 scans the current film gate on the bench-tested reflecta RPS 10M at 1250 ppi. In **Capture**, choose **Scan frame…** to save an uncorrected 16-bit RGB TIFF. The **Position & focus** workspace offers whole-frame transport, fine positioning, and manual focus. Check the gate between steps, especially near a strip end. **Open TIFFs…** opens multiple captures. Select a frame by name and choose **Inspect → Positive proof** to preview a negative as a positive. **Export** saves the archival TIFF with its original samples.
+[Download the latest release](https://github.com/Maierhofer-Technology/SilverCraft/releases/latest) · [Report an issue](https://github.com/Maierhofer-Technology/SilverCraft/issues/new/choose) · [Join the discussion](https://github.com/Maierhofer-Technology/SilverCraft/discussions) · [Support on Ko-fi](https://ko-fi.com/maierhofertechnology)
 
-![The offline Capture workspace with the floating ribbon, Ko-fi and New issue actions, and a synthetic film frame](docs/media/scan-workspace.png)
+![SilverCraft scanner picker showing the USB refresh control and offline project shortcuts](docs/media/scan-workspace.png)
 
-## Run locally
+## Install
 
-Install Rust with Cargo, rustfmt, and Clippy. CI pins its compiler in the setup action. Linux development packages are listed in the CI guide. The initial prototype uses all three driver crates from this checkout. On Linux the window runs under X11 or XWayland.
+Choose the package for your operating system and CPU from the release. Packages are built for x86-64 and ARM64 on macOS, Windows, and Linux. Each release includes SHA-256 checksums. The macOS ZIP contains an ad-hoc-signed app bundle for local testing. Linux uses X11 or XWayland.
+
+| Scanner | Current support |
+| --- | --- |
+| reflecta RPS 10M | Firmware 1.70 was tested on an Intel Mac at 1250 ppi, including RGB16 capture, film transport, fine positioning, and manual focus. |
+| Epson Perfection V850 Pro | USB family discovery. |
+| Other models | Open a scanner observation to help investigate support. |
+
+## Scan and organize a roll
+
+1. On **Choose a scanner**, click **Refresh USB** and select the unit by USB location. Press **Command+T** on macOS or **Ctrl+T** on Windows and Linux to start another scanner session. Each tab keeps its own scanner, controls, and project folder.
+2. In **Position & focus**, align the film gate, set focus, and make a **Preview scan**. The first release draws a reduced in-memory preview from the verified 1250 ppi optical profile.
+3. In **Capture**, set a project folder, filename prefix, and next number. For example, a prefix of `2026-08 Verona Leica M2 FP4` yields `2026-08 Verona Leica M2 FP4 - 001.tiff`. **Scan frame** writes and verifies the current frame at full captured resolution.
+4. In **Inspect**, use ↑ and ↓ to step through SilverCraft-generated `.tiff` files in the folder. **Density** reads relative RGB optical density over the original transmission samples. **Edit frames…** assigns an estimated analog capture date, renames or numbers one or all project frames, and can increment a complete timestamp by a fixed interval.
+5. In **Export**, save a copy of the archived TIFF. **Open project…** lets you review a folder offline. **Open TIFFs…** opens individual RGB16 files, including legacy `.tif` scans.
+
+## Help bring another scanner back
+
+You can contribute a compatible-model report, test a package, document a repeatable result, or work on a Rust issue. Owners can also offer access to a physical scanner for clean-room driver development. The operator can run agreed tests locally. If remote operation would help, open a discussion about an authenticated overlay network to an isolated test computer with operator supervision. That would let the scanner stay on your bench. Use the hardware form to describe the model and how it can be tested. [Offer scanner access](https://github.com/Maierhofer-Technology/SilverCraft/issues/new?template=hardware-access.yml) · [Contributor guide](CONTRIBUTING.md) · [Roadmap](ROADMAP.md)
+
+## Build and automate
+
+The desktop, CLI, and MCP server use the same Rust acquisition and TIFF code. This checkout includes the scanner crates.
 
 ```sh
 cargo run --locked
-cargo run --locked -- list-devices
-cargo run --locked -- export-replay sample.tif
-cargo run --locked -- scan-rps10m frame-01.tif
-cargo run --locked -- view frame-01.tif
+cargo run --locked -- export-replay sample.tiff
+cargo run --locked -- project /absolute/path/to/scans
+cargo run --locked -- mcp --output-dir /absolute/path/to/scans
 ```
 
-`silvercraft film-status-rps10m` reads the eight-byte hardware status without moving film. `silvercraft move-rps10m next` requests one movement toward the next frame. Exposed frame numbering and transport distance depend on loading and strip position. Capture and movement are explicit, separate operations.
+The MCP server uses stdio. Point your client to the SilverCraft executable and pass `mcp --output-dir /absolute/path/to/scans`. Use `list_devices` and `inspect_scanner` to identify a unit. Hardware tools accept the explicit USB `location`. The CLI accepts `--device <location>` before a scanner command. [Design guide](DESIGN.md) · [Architecture](docs/architecture.md) · [Build guide](docs/ci.md) · [Protocol and name research](docs/research.md)
 
-Start a hardware session from **Capture**. Refresh the device list, select the intended scanner, then choose **Connect**. Available controls follow the verified driver profile. A disconnected workstation can still open and inspect TIFFs. The CLI accepts `--device <location>` before a scanner command. MCP tools accept the optional `location` returned by `list_devices`. Use `inspect_scanner` to verify a single source.
-
-For manual focus, open **Position & focus** or run `silvercraft scan-rps10m frame-01.tif --focus 15`. The loaded bench unit accepts positions 1 through 30. A manual scan sets the chosen position before acquisition and records the focus readback. Fine positioning uses `silvercraft nudge-rps10m next 1` or `previous`. Each motor step is nominally 0.106 mm. Check the visible border in a scan to measure its optical effect. Select a step count for one request to correct a larger offset.
-
-For a separately acquired, tightly packed 16-bit RGB plane, the bench CLI also accepts `silvercraft export-rgb16le <width> <height> <input.raw> <new.tif>`. The resulting TIFF records its external origin. See the [frame contract](docs/architecture.md).
-
-The replay TIFF contains an uncorrected synthetic frame. The desktop preview can display an inversion without altering the exported samples. A LightCraft 0.13.0 smoke test imported the TIFF, changed exposure, and exported a 384 × 256 image. On a physical Kodak Gold 200 strip, SilverCraft also preserved every one of the 25,772,589 channel values from a SilverFast reference scan. LightCraft opened and developed the result. [Physical bench record](docs/bench/2026-12-03.md)
-
-## Native MCP
-
-Use the same binary as an MCP stdio server. Pick an existing directory for exports and set absolute paths in your client's configuration. A packaged macOS executable lives at `SilverCraft.app/Contents/MacOS/silvercraft`.
-
-```json
-{
-  "mcpServers": {
-    "silvercraft": {
-      "command": "/absolute/path/to/silvercraft",
-      "args": ["mcp", "--output-dir", "/absolute/path/to/captures"]
-    }
-  }
-}
-```
-
-`list_devices` lists matching USB families. `scan_current_frame` writes the current gate to a new TIFF. `move_film` takes a `direction` of `next` or `previous` and returns the status readings before and after the movement. `export_replay` accepts a single filename such as `{"filename":"frame-001.tif"}` and returns the dimensions and verified sample count. Each export needs a new filename.
-
-## Join the project
-
-Have a film scanner, a negative converter, or an ARM machine? A reproducible device observation or a second-reader TIFF test will help establish what works. Choose an issue with the **help wanted** label or propose a focused hardware test. Private collaborators can participate now. Public contributions open with the first public preview. [Contributor guide](CONTRIBUTING.md) · [First milestone](https://github.com/Maierhofer-Technology/SilverCraft/milestone/1) · [Support the project on Ko-fi](https://ko-fi.com/maierhofertechnology)
-
-[Design guide](DESIGN.md) · [Next session](TODO.md) · [Roadmap](ROADMAP.md) · [Architecture and driver repositories](docs/architecture.md) · [Builds and reviews](docs/ci.md) · [Name and clean-room research](docs/research.md) · [Apache License 2.0](LICENSE)
+SilverCraft is available under the Apache License 2.0. Packages include third-party notices. [License](LICENSE) · [Dependency notices](THIRD_PARTY.md)

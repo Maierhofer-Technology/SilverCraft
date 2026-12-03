@@ -121,6 +121,10 @@ impl Settings {
         self.open = true;
     }
 
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     fn page_contents(&mut self, ui: &mut egui::Ui) {
         match self.page {
             Page::Workbench => {

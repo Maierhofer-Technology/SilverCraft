@@ -6,14 +6,14 @@ SilverCraft helps an operator position film, inspect its detail, and preserve th
 
 Follow the TerraCraft desktop layout. Use a slim charcoal app bar at the top for application context and Settings. Give the workspace switcher and the active ribbon separate white cards on the off-white canvas below it. Open the switcher directly beneath its button. Keep the bottom status bar in view for the current source, operation progress, completion, or an actionable error. Opening a menu or changing workspaces must preserve the frame selection.
 
-- **Capture** selects a source, connects a scanner, shows its capabilities, and scans the current frame. The Frames list and document tabs identify each open capture by name and show the current selection. Thumbnail grids and a filmstrip are planned for larger sets.
-- **Position & focus** groups whole-frame travel, fine film positioning, and manual focus separately. Show the unit beside each value. Distinguish the requested motion from device readback and optical confirmation. Each activation submits one movement.
-- **Inspect** shows a single frame at fit or actual pixels, its transmission image or a positive proof, and a histogram. Label which samples the histogram measures. Give the preview the space released when the Inspector closes.
+- **Capture** shows the project folder and naming sequence and scans the current frame. The Frames list shows the SilverCraft-generated .tiff files in the chosen project folder and marks the selected frame. The tabs represent scanner sessions. Thumbnail grids and a filmstrip are planned for larger sets.
+- **Position & focus** is the first workspace and groups preview acquisition, whole-frame travel, fine film positioning, and manual focus separately. Show the unit beside each value. Distinguish the requested motion from device readback and optical confirmation. Each activation submits one movement.
+- **Inspect** shows a single frame at fit or actual pixels, its transmission image or a positive proof, and a histogram. Arrow Up and Arrow Down step through project frames. The density tool reads relative optical density from raw transmission samples. **Edit frames…** sets the estimated analog capture date and an optional filename sequence. Label which samples the histogram measures. Give the preview the space released when the Inspector closes.
 - **Export** identifies the selected frame, its provenance, output format, dimensions, and bit depth before saving. Keep archival RGB16 TIFF output independent of preview inversion, zoom, shading correction, and display tone adjustments.
 
 ## Source, connection, and capabilities
 
-Show **Source**, **Connect**, and **Capabilities** together in Capture. Discovery lists candidates by device, including ambiguous USB identities. Let the operator choose a particular device and connect explicitly. Show the confirmed model and the operations its driver supports for that device and current medium. For an unverified mode, show the reason the action is unavailable. On disconnect, update the status and keep open TIFFs accessible. Opening an existing file or synthetic replay requires no hardware action. Label synthetic data in the grid, detail view, and export.
+Use the KOMPASS start layout for scanner selection, with a left navigation rail and USB device cards in the main area. **Refresh USB** lists candidates with individual bus addresses. Command+T or Ctrl+T opens a new tab at this picker. A tab binds to one explicit device and retains its own project and operation state. Show the confirmed model and the operations its driver supports for that device and current medium. For an unverified mode, show the reason the action is unavailable. On disconnect, update the status and keep open TIFFs accessible. Opening an existing file or synthetic replay requires no hardware action. Label synthetic data in the grid, detail view, and export.
 
 ## Appearance and interaction
 
@@ -35,6 +35,6 @@ The four Craft repositories use different documentation paths. SilverCraft keeps
 | LightCraft | Grid, detail, filmstrip, and image zoom are documented as distinct interactions | [docs/ui-parity.md](https://github.com/storytold/lightcraft/blob/41bba7b486dd5064bebdbe82f229f0de81d61872/docs/ui-parity.md) |
 | PhotoCraft | Shared visual tokens, text contrast, and handling labels in narrow panels | [docs/ui-design.md](https://github.com/storytold/photocraft/blob/2de7eb5779839b83bd7aace63d9e8033313d8015/docs/ui-design.md) |
 
-Keep **Ko-fi** and **New issue** independently accessible in the top bar. The latter opens the private project’s issue template chooser. The planned scanner manager shows installed and available model-specific driver packages before offering installation.
+Keep **Ko-fi** and **New issue** independently accessible in the top bar. The latter opens the project’s issue template chooser. The planned scanner manager shows installed and available model-specific driver packages before offering installation.
 
 Use synthetic fixtures for shared screenshots and design reviews. Keep scanner-owner photographs and traces private.

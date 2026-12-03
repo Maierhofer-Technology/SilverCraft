@@ -37,7 +37,7 @@ Record the canonical SHA in the integration pull request. The app repository's t
 
 ## On-demand driver packages
 
-Proposed for a later release. The v0.1.0 app bundles the measured reflecta backend and Epson discovery. The capture workspace lists attached candidates and binds a selection to its current USB location. The driver checks the device identity again on each operation. Open TIFFs remain available while disconnected.
+Proposed for a later release. The app bundles the measured reflecta backend and Epson discovery. The start page lists attached candidates and binds each scanner tab to its current USB location. The driver checks the device identity again on each operation. Open TIFFs remain available while disconnected.
 
 In the proposed scanner manager, select a detected unit or search by manufacturer and model. Show the matching driver, maintained version, platform support, download size, and capabilities. Distinguish **Installed**, **Available to install**, **Discovery only**, and **No compatible driver**. Only advertise capture, strip transport, fine positioning, manual focus, infrared, or feeder controls that the identified unit and loaded driver report.
 

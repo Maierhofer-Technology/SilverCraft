@@ -9,7 +9,7 @@ on:
         default: hosted
         options: [hosted, prefer-lab]
       publish_release:
-        description: Publish a private release for this version tag after all six builds pass.
+        description: Publish a release for this version tag after all six builds pass.
         type: boolean
         default: false
 permissions:
@@ -46,10 +46,10 @@ jobs:
           target: ${{ matrix.target }}
 
   release:
-    name: Publish private desktop release
+    name: Publish desktop release
     needs: native
     if: >-
-      inputs.publish_release && github.event.repository.private &&
+      inputs.publish_release && github.repository == 'Maierhofer-Technology/SilverCraft' &&
       github.ref_type == 'tag' && startsWith(github.ref_name, 'v') &&
       needs.native.result == 'success'
     runs-on: ubuntu-24.04
@@ -134,7 +134,7 @@ jobs:
           marker="<!-- silvercraft-desktop-builds:$GITHUB_RUN_ID:$GITHUB_SHA -->"
           verify_ref() {
             local object sha
-            test "$(gh api "$repo" --jq .visibility)" = private
+            test "$GITHUB_REPOSITORY" = Maierhofer-Technology/SilverCraft
             object=$(gh api "$repo/git/ref/tags/$tag" --jq .object)
             while [[ "$(jq -r .type <<< "$object")" == tag ]]; do
               sha=$(jq -er .sha <<< "$object")

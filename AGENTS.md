@@ -12,7 +12,7 @@ SilverCraft preserves film scanner samples for later development. Start with the
 - Use native Rust for scanner communication. Keep the existing operating system USB interface underneath it. Preserve an explicit capability error when a device, format, or operation is unverified.
 - Run the commands in CONTRIBUTING.md, exercise the changed entry point, and record exactly what was tested. Use a new path for capture output. Verify the decoded samples against the acquired buffer. Keep terminal diagnostics off MCP stdout.
 - Update the canonical driver repository first and synchronize its subtree under drivers/. Keep the shared interface and backend working together in a fresh checkout. See docs/architecture.md.
-- Use GitHub issues and milestones as the task queue. An agent may implement and test a change. The maintainer decides hardware-support claims, merges, and releases. Keep all four repositories and build artifacts private during prototype work. A successful CI run does not trigger a publication or crates.io upload.
+- Use GitHub issues and milestones as the task queue. An agent may implement and test a change. The maintainer decides hardware-support claims, merges, and releases. The public app repository accepts issues and pull requests. Keep private bench evidence out of all repositories, issue attachments, and build artifacts. Release publishing requires an explicit dispatch on the reviewed tag.
 
 ## Desktop design
 

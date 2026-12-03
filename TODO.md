@@ -1,6 +1,6 @@
 # Next session
 
-Start from the private v0.1.0 tag and the [roadmap](ROADMAP.md).
+Start from the v0.1.1 tag and the [roadmap](ROADMAP.md).
 
 ## First priority: automatic reflecta strip scanning
 
@@ -13,4 +13,4 @@ Start with a user-loaded strip and one **Scan strip** action. Detect the leader 
 - Compare manual focus positions on a target across the film plane. The unit returns to position 0 after acquisition. Characterize autofocus separately and measure fine transport in both directions, including backlash and behavior near strip ends.
 - Verify maximum-resolution acquisition, mounted slides, and interrupted acquisition recovery. Record repeatability on a second machine and physical Windows and Linux USB bindings.
 - Exercise the Epson V850 Pro transparency unit. Evaluate infrared and linear DNG once model-specific calibration and independent readers are available.
-- Before a public preview, complete the name and third-party review and activate CodeRabbit. See open GitHub milestones for ownership and test criteria.
+- Expand the name review for supported markets and keep the shipped dependency notices current. See open GitHub milestones for ownership and test criteria.

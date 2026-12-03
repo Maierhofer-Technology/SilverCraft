@@ -1,6 +1,12 @@
 # Contributing to SilverCraft
 
-Help us get a real film frame from a reflecta RPS 10M into a lossless image that another editor can open. A USB identification report, an independently decoded test image, or a reproducible hardware observation is as welcome as a Rust patch. The private prototype currently accepts contributions from repository collaborators. Once the project opens, anyone can use the same issue forms and submit a pull request.
+Help preserve film with older scanners. A USB identification report, an independently decoded test image, or a reproducible hardware observation is as welcome as a Rust patch. Use the public issue forms and submit pull requests with the evidence another contributor needs to reproduce your result.
+
+## Offer access to a scanner
+
+Tell us which scanner and test host you can make available through the [hardware access form](https://github.com/Maierhofer-Technology/SilverCraft/issues/new?template=hardware-access.yml). For clean-room development, an observer records the operation, device response, firmware, and uncertainty. An implementer works from the resulting behavior description and independently created fixtures.
+
+Start with an operator-run test on your own bench. For an interactive session, we can discuss a short-lived authenticated overlay to a dedicated test computer with the scanner attached. The owner would approve operations and retain physical control and the ability to disconnect. Agree on participants, test media, and which redacted observations may be shared before connecting.
 
 ## Choose one task
 
@@ -19,7 +25,7 @@ cargo test --locked --workspace --all-targets
 cargo run --locked -- export-replay sample.tif
 ```
 
-Use a new filename for each export. A replay run exercises the file pipeline. A hardware claim also needs the scanner model, evidence of the operation, and its result. Make changes to the shared scanner contract or a backend in its canonical driver repository and update the app's pinned copy in a follow-up pull request.
+Use a new filename for each export. A replay run exercises the file pipeline. A hardware claim also needs the scanner model, evidence of the operation, and its result. For a change to the shared scanner contract or a backend, open an issue here first. The maintainer coordinates the canonical driver repository and the app's pinned copy.
 
 Each directory under `drivers/` is a separate Cargo workspace. Repeat the three Rust checks from the affected driver directory to run its own unit tests. CI checks the app and all three driver workspaces on each change.
 

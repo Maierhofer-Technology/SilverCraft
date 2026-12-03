@@ -16,9 +16,9 @@ The maintainer selected standard GitHub-hosted runners for the private prototype
 
 During private development, standard runners draw from the organization's included compute allowance. The organization had a zero-dollar Actions overage budget with a hard stop when the prototype was set up. A job may stop at the limit. Check the current budget before dispatching the matrix. [Hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) · [Plan allowances](https://docs.github.com/en/billing/reference/product-usage-included)
 
-## Package a private release
+## Package a release
 
-Push the reviewed commit and its matching version tag. Dispatch **Desktop builds** on that tag with hosted machines and `publish_release=true`. The release job checks the tag and Cargo version, packages all six native artifacts, and verifies all uploaded SHA-256 digests before publishing in the private repository. Download the matching architecture and verify it against `SHA256SUMS`. The current Intel Mac uses `x86_64-apple-darwin`.
+Push the reviewed commit and its matching version tag. Dispatch **Desktop builds** on that tag with hosted machines and `publish_release=true`. The release job checks the tag and Cargo version, packages all six native artifacts, and verifies all uploaded SHA-256 digests before publishing in the SilverCraft repository. Download the matching architecture and verify it against `SHA256SUMS`. The current Intel Mac uses `x86_64-apple-darwin`.
 
 ## PC2021 and mac-mini-m4
 
@@ -55,7 +55,7 @@ Confirm the runner is **Idle** in the repository settings. For persistent operat
 
 ## Code review
 
-CodeRabbit is deferred until the public preview at the maintainer's request. The US English review configuration is ready. At publication, install the GitHub App for the selected repositories and verify its first pull request review. CodeRabbit offers free hosted reviews for public repositories under its open-source plan. [GitHub App](https://github.com/apps/coderabbitai) · [CodeRabbit pricing and open-source eligibility](https://www.coderabbit.ai/pricing)
+The repository configuration enables US English CodeRabbit reviews on ready pull requests. The organization installs the GitHub App with access to the SilverCraft repository. Verify the integration on a regular pull request. CodeRabbit offers free hosted reviews for public repositories under its open-source plan. [GitHub App](https://github.com/apps/coderabbitai) · [CodeRabbit pricing and open-source eligibility](https://www.coderabbit.ai/pricing)
 
 When repository rules are available, configure the default branch to require **Rust checks** and resolved review conversations. The maintainer makes the merge decision. Dependabot groups compatible Cargo updates monthly and separately checks action revisions. Each ecosystem can open one update pull request at a time.
 

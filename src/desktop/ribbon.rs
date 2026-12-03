@@ -23,8 +23,8 @@ pub(super) enum Mode {
 
 impl Mode {
     const ALL: [Self; 4] = [
-        Self::Capture,
         Self::PositionFocus,
+        Self::Capture,
         Self::Inspect,
         Self::Export,
     ];
@@ -35,15 +35,6 @@ impl Mode {
             Self::PositionFocus => "Position & focus",
             Self::Inspect => "Inspect",
             Self::Export => "Export",
-        }
-    }
-
-    pub(super) fn heading(self) -> &'static str {
-        match self {
-            Self::Capture => "Acquisition",
-            Self::PositionFocus => "Film controls",
-            Self::Inspect => "Preview",
-            Self::Export => "Archive",
         }
     }
 
@@ -58,9 +49,9 @@ impl Mode {
 
     fn description(self) -> &'static str {
         match self {
-            Self::Capture => "Choose a scanner or open a saved frame.",
-            Self::PositionFocus => "Align the film and choose an optical focus.",
-            Self::Inspect => "Check the image, pixel values, and histogram.",
+            Self::Capture => "Save scans to the project folder.",
+            Self::PositionFocus => "Align the film, set focus, and make a preview.",
+            Self::Inspect => "Review frames and measure relative density.",
             Self::Export => "Save the full-precision archival TIFF.",
         }
     }

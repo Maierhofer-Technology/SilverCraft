@@ -1,0 +1,24 @@
+name: Offer scanner access
+description: Help develop a clean-room driver using a scanner on your bench.
+title: "[Hardware access] "
+labels: ["help wanted"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Scanner make and exact model
+      description: Include firmware and USB vendor and product IDs if known.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Available host and way to test
+      description: Tell us your host OS and whether you can run agreed observations locally or discuss supervised remote access to a dedicated test host.
+    validations:
+      required: true
+  - type: textarea
+    id: media
+    attributes:
+      label: Test media and constraints
+      description: Include available expendable slides or strips, time windows, and operations you are comfortable testing. Keep credentials, network addresses, serial numbers, and private images out of this public form.
