@@ -262,11 +262,25 @@ fn open_scanner() -> io::Result<Session> {
         ));
     }
     let device = info.open().wait().map_err(io::Error::other)?;
-    let config = device.active_configuration().map_err(io::Error::other)?;
-    if !matches_layout(device.device_descriptor(), config) {
+    // A cold-started macOS USB device can still be in the Address state. Check
+    // its complete, unique advertised layout before selecting configuration 1.
+    let advertised = device
+        .configurations()
+        .any(|config| matches_layout(device.device_descriptor(), config));
+    if !advertised {
         return Err(io::Error::other(
             "USB descriptors differ from the measured layout",
         ));
+    }
+    if device.active_configuration().is_err() {
+        device
+            .set_configuration(1)
+            .wait()
+            .map_err(io::Error::other)?;
+    }
+    let active = device.active_configuration().map_err(io::Error::other)?;
+    if !matches_layout(device.device_descriptor(), active) {
+        return Err(io::Error::other("Unexpected active USB configuration"));
     }
     let interface = device.claim_interface(0).wait().map_err(io::Error::other)?;
     if interface.get_alt_setting() != 0 {

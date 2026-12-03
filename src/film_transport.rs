@@ -118,7 +118,10 @@ pub(crate) fn require_scan_status(status: &[u8; 8]) -> io::Result<()> {
 pub(crate) fn require_loaded_status(status: &[u8; 8]) -> io::Result<()> {
     // The third byte is a relative index. The focus can change while the film
     // remains still. The loaded reference reported a maximum focus of 30.
-    if matches!(status, [0, 0, _, focus, 30, 0, 0x0d | 0x1d, 0 | 1] if *focus <= 30) {
+    // Bits 0 and 2 indicate medium and strip carrier. The two other
+    // observed bits change independently as the strip moves through the gate.
+    if matches!(status, [0, 0, _, focus, 30, 0, flags, 0 | 1] if *focus <= 30 && flags & !0x18 == 0x05)
+    {
         return Ok(());
     }
     Err(io::Error::new(
@@ -338,7 +341,9 @@ mod tests {
         for (index, focus) in [(0, 0), (0, 1), (255, 30)] {
             assert!(require_loaded_status(&[0, 0, index, focus, 30, 0, 0x0d, 1]).is_ok());
         }
-        assert!(require_loaded_status(&[0, 0, 2, 0, 30, 0, 0x1d, 0]).is_ok());
+        for flags in [0x05, 0x0d, 0x15, 0x1d] {
+            assert!(require_loaded_status(&[0, 0, 3, 0, 30, 0, flags, 0]).is_ok());
+        }
         for (focus, max_focus, flags) in [
             (31, 30, 0x0d),
             (0, 31, 0x0d),
