@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - PC2021
+    - mac-mini-m4

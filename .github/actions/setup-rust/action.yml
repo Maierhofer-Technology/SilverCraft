@@ -1,0 +1,25 @@
+name: Prepare the Rust build environment
+description: Install the pinned native toolchain and Linux window-system headers.
+inputs:
+  target:
+    description: Native Rust target triple for the runner.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install Linux development libraries
+      if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends \
+          pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+    - name: Select the native Rust toolchain for this job
+      shell: bash
+      env:
+        NATIVE_TARGET: ${{ inputs.target }}
+      run: |
+        toolchain="1.99.1-$NATIVE_TARGET"
+        rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy
+        echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+        rustup run "$toolchain" rustc -vV

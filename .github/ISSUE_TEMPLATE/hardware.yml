@@ -1,0 +1,31 @@
+name: Scanner observation
+description: Help identify a scanner or document one reproducible operation.
+title: "[Scanner] "
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: Model, firmware if known, and USB vendor/product IDs
+      placeholder: "Include the exact model printed on the case."
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system, CPU architecture, and SilverCraft version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: observation
+    attributes:
+      label: Operation and observed result
+      description: Describe your starting state, media, command or UI action, and result. Specify whether you used physical hardware or replay data.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence and permission to share
+      description: Use your own redacted observations or link a public specification. Remove serial numbers and personal images. Include the origin and license for any shared fixture.
+    validations:
+      required: true

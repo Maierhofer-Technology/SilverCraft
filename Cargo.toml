@@ -1,0 +1,21 @@
+[package]
+name = "silvercraft"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "Apache-2.0"
+description = "A native workspace for preserving film scanner captures"
+
+[dependencies]
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+epson-v850 = { path = "drivers/epson-v850" }
+reflecta-rps10m = { path = "drivers/reflecta-rps10m" }
+rfd = "0.17"
+rmcp = { version = "3", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }
+scanner-interface = { path = "drivers/scanner-interface" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tiff = { version = "0.11", default-features = false }
+tokio = { version = "1", features = ["rt"] }

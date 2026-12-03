@@ -1,0 +1,17 @@
+name: Bug, feature, or development task
+description: Propose one change with an observable outcome.
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: What are you trying to do?
+      description: For a bug, include the version, platform, steps to reproduce, and actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: How will we know it works?
+      description: Describe one observable outcome. Mention relevant files, formats, public references, or sample data you can share.
+    validations:
+      required: true

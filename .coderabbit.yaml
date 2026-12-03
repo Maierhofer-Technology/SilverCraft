@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "drivers/**"
+      instructions: "Check device identity evidence, capture capability claims, transfer bounds, cancellation, and the provenance of protocol facts."
+    - path: "src/**"
+      instructions: "Check lossless sample preservation, explicit fixture labeling, consistent behavior across the desktop and MCP, and safe output-file handling."
+    - path: ".github/**"
+      instructions: "Check runner isolation, permissions, private repository access, and which events can publish artifacts or use lab machines."

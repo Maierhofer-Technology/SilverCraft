@@ -1,0 +1,42 @@
+name: Build a native desktop artifact
+description: Test the workspace, run the replay exporter, and archive the executable.
+inputs:
+  target:
+    description: Native target triple.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup-rust
+      with:
+        target: ${{ inputs.target }}
+    - uses: ./.github/actions/check-workspaces
+    - name: Build and verify the release binary
+      shell: bash
+      env:
+        NATIVE_TARGET: ${{ inputs.target }}
+      run: |
+        cargo build --locked --release --target "$NATIVE_TARGET" --bin silvercraft
+        executable=silvercraft
+        if [[ "$RUNNER_OS" == Windows ]]; then executable=silvercraft.exe; fi
+        bin_dir="target/$NATIVE_TARGET/release"
+        fixture_dir="$(mktemp -d)"
+        trap 'rm -rf -- "$fixture_dir"' EXIT
+        "$bin_dir/$executable" export-replay "$fixture_dir/negative.tif"
+        test -s "$fixture_dir/negative.tif"
+        mkdir -p target/dist
+        case "$RUNNER_OS" in
+          Windows) cp "$bin_dir/$executable" target/dist/ ;;
+          macOS)
+            bash packaging/macos-bundle.sh "$bin_dir/$executable" "$fixture_dir/SilverCraft.app"
+            codesign --verify --deep --strict "$fixture_dir/SilverCraft.app"
+            ditto -c -k --keepParent "$fixture_dir/SilverCraft.app" "target/dist/silvercraft-$NATIVE_TARGET.zip"
+            ;;
+          Linux) tar -czf "target/dist/silvercraft-$NATIVE_TARGET.tar.gz" -C "$bin_dir" "$executable" ;;
+        esac
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: silvercraft-${{ inputs.target }}
+        path: target/dist/
+        retention-days: 7
+        if-no-files-found: error

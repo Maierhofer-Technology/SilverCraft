@@ -1,0 +1,23 @@
+name: Check the app and each independent scanner workspace
+description: Run native tests and optionally check formatting and Clippy in all four repositories.
+inputs:
+  lint:
+    description: Include formatting and lint checks.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        INCLUDE_LINT: ${{ inputs.lint }}
+        CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      run: |
+        for manifest in Cargo.toml drivers/{scanner-interface,reflecta-rps10m,epson-v850}/Cargo.toml; do
+          echo "::group::$manifest"
+          if [[ "$INCLUDE_LINT" == true ]]; then
+            cargo fmt --manifest-path "$manifest" --all -- --check
+            cargo clippy --manifest-path "$manifest" --locked --workspace --all-targets -- -D warnings
+          fi
+          cargo test --manifest-path "$manifest" --locked --workspace
+          echo "::endgroup::"
+        done
