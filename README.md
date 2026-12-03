@@ -47,4 +47,4 @@ Use the same binary as an MCP stdio server. Pick an existing directory for expor
 
 Have a film scanner, a negative converter, or an ARM machine? A reproducible device observation or a second-reader TIFF test will help establish what works. Choose an issue with the **help wanted** label or propose a focused hardware test. Private collaborators can participate now. Public contributions open with the first public preview. [Contributor guide](CONTRIBUTING.md) · [First milestone](https://github.com/Maierhofer-Technology/SilverCraft/milestone/1) · [Support the project on Ko-fi](https://ko-fi.com/maierhofertechnology)
 
-[Roadmap](ROADMAP.md) · [Architecture and driver repositories](docs/architecture.md) · [Builds and reviews](docs/ci.md) · [Name and clean-room research](docs/research.md) · [Apache License 2.0](LICENSE)
+[Next session](TODO.md) · [Roadmap](ROADMAP.md) · [Architecture and driver repositories](docs/architecture.md) · [Builds and reviews](docs/ci.md) · [Name and clean-room research](docs/research.md) · [Apache License 2.0](LICENSE)
