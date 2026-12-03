@@ -28,6 +28,8 @@ struct ExportArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MoveArgs {
+    /// Host USB location returned by list_devices. Omit only for a unique matching scanner.
+    location: Option<String>,
     /// A step relative to the current frame index.
     direction: crate::FilmDirection,
 }
@@ -35,6 +37,8 @@ struct MoveArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ScanArgs {
+    /// Host USB location returned by list_devices. Omit only for a unique matching scanner.
+    location: Option<String>,
     filename: String,
     /// Optional manual focus, 1 through 30 on the measured scanner.
     focus: Option<u8>,
@@ -43,6 +47,8 @@ struct ScanArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NudgeArgs {
+    /// Host USB location returned by list_devices. Omit only for a unique matching scanner.
+    location: Option<String>,
     direction: crate::FilmDirection,
     /// A single relative adjustment. Defaults to one nominal 0.106 mm step.
     steps: Option<u8>,
@@ -51,8 +57,16 @@ struct NudgeArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct FocusArgs {
+    /// Host USB location returned by list_devices. Omit only for a unique matching scanner.
+    location: Option<String>,
     /// Omit to read the current position. Specify 1 through 30 to set manual focus.
     position: Option<u8>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LocationArgs {
+    location: String,
 }
 
 fn output_path(dir: &Path, name: &str) -> io::Result<PathBuf> {
@@ -108,6 +122,21 @@ impl Server {
     }
 
     #[tool(
+        description = "Identify one scanner at the given host USB location and return verified driver capabilities without film transport or optical acquisition.",
+        annotations(read_only_hint = true)
+    )]
+    async fn inspect_scanner(
+        &self,
+        Parameters(args): Parameters<LocationArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        tool_result(
+            tokio::task::spawn_blocking(move || crate::inspect_scanner(&args.location))
+                .await
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
+        )
+    }
+
+    #[tool(
         description = "Scan the film currently in the reflecta RPS 10M gate at 1250 ppi. Starts one optical scan, leaves the film position unchanged and saves a verified new RGB16 TIFF."
     )]
     async fn scan_current_frame(
@@ -117,7 +146,9 @@ impl Server {
         let path = output_path(&self.output_dir, &args.filename);
         tool_result(
             tokio::task::spawn_blocking(move || {
-                path.and_then(|path| crate::scan_rps10m_with_focus(&path, args.focus))
+                path.and_then(|path| {
+                    crate::scan_rps_at(args.location.as_deref(), &path, args.focus)
+                })
             })
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
@@ -133,9 +164,11 @@ impl Server {
         Parameters(args): Parameters<MoveArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         tool_result(
-            tokio::task::spawn_blocking(move || crate::move_rps10m(args.direction))
-                .await
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
+            tokio::task::spawn_blocking(move || {
+                crate::move_rps_at(args.location.as_deref(), args.direction)
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
         )
     }
 
@@ -147,9 +180,11 @@ impl Server {
         Parameters(args): Parameters<FocusArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         tool_result(
-            tokio::task::spawn_blocking(move || crate::focus_rps10m(args.position))
-                .await
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
+            tokio::task::spawn_blocking(move || {
+                crate::focus_rps_at(args.location.as_deref(), args.position)
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
         )
     }
 
@@ -163,7 +198,11 @@ impl Server {
     ) -> Result<CallToolResult, ErrorData> {
         tool_result(
             tokio::task::spawn_blocking(move || {
-                crate::nudge_rps10m_steps(args.direction, args.steps.unwrap_or(1))
+                crate::nudge_rps_at(
+                    args.location.as_deref(),
+                    args.direction,
+                    args.steps.unwrap_or(1),
+                )
             })
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
@@ -190,7 +229,7 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("silvercraft", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Discover USB scanners, scan the current reflecta film gate, move the film, and export a synthetic replay. Each TIFF requires a new filename.")
+            .with_instructions("Use list_devices to find USB candidates and inspect_scanner to check a location's model, firmware, and driver capabilities. Supply that location to scan, focus, and film movement tools. Each hardware action rechecks identity. Use export_replay for a software-only frame. Each TIFF requires a new filename.")
     }
 }
 

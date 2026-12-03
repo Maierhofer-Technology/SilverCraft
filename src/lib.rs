@@ -6,7 +6,7 @@ use std::{
 };
 
 use reflecta_rps10m::calibration::{SENSOR_COLUMNS, ShadingCalibration};
-use scanner_interface::{RawFrame, list_usb_devices};
+use scanner_interface::{RawFrame, UsbDevice, list_usb_devices};
 use serde::Serialize;
 use tiff::{
     ColorType,
@@ -31,24 +31,29 @@ enum FrameOrigin<'a> {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ScannerCandidate {
     pub family: &'static str,
     pub usb_id: String,
     pub product_name: Option<String>,
     pub location: String,
+    /// Discovery does not establish an optical acquisition capability.
     pub capture_available: bool,
     /// A matching USB bridge still requires an active firmware and model check.
     pub capture_requires_identification: bool,
 }
 
 pub fn scanner_candidates() -> io::Result<Vec<ScannerCandidate>> {
+    Ok(classify_usb_devices(list_usb_devices()?))
+}
+
+fn classify_usb_devices(devices: Vec<UsbDevice>) -> Vec<ScannerCandidate> {
     let mut candidates = Vec::new();
-    for device in list_usb_devices()? {
-        let family = if reflecta_rps10m::matches(&device) {
-            "Reflecta RPS family"
+    for device in devices {
+        let (family, capture_requires_identification) = if reflecta_rps10m::matches(&device) {
+            ("Reflecta RPS family", true)
         } else if epson_v850::matches(&device) {
-            "Epson V800/V850 family"
+            ("Epson V800/V850 family", false)
         } else {
             continue;
         };
@@ -57,12 +62,12 @@ pub fn scanner_candidates() -> io::Result<Vec<ScannerCandidate>> {
             usb_id: format!("{:04x}:{:04x}", device.vendor_id, device.product_id),
             product_name: device.product_name,
             location: device.location,
-            capture_available: family == "Reflecta RPS family",
-            capture_requires_identification: family == "Reflecta RPS family",
+            capture_available: false,
+            capture_requires_identification,
         });
     }
     candidates.sort_by(|a, b| a.location.cmp(&b.location));
-    Ok(candidates)
+    candidates
 }
 
 #[derive(Debug, Serialize)]
@@ -165,15 +170,111 @@ fn claim_operation() -> io::Result<std::sync::MutexGuard<'static, ()>> {
         .map_err(|_| io::Error::other("Another scanner operation is in progress."))
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ScannerCapabilities {
+    pub capture: bool,
+    pub frame_transport: bool,
+    pub fine_transport: bool,
+    pub manual_focus: bool,
+}
+
+/// A verified session selection. USB addresses are rediscovered after reconnection.
+#[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
+pub struct ScannerSelection {
+    pub family: &'static str,
+    pub location: String,
+    pub model: String,
+    pub firmware: String,
+    pub capabilities: ScannerCapabilities,
+}
+
+impl ScannerSelection {
+    pub fn connect(candidate: &ScannerCandidate) -> io::Result<Self> {
+        if candidate.usb_id != "05e3:0144" {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This scanner family currently supports discovery only.",
+            ));
+        }
+        let _operation = claim_operation()?;
+        let scanner = open_rps(Some(&candidate.location))?;
+        let supported = scanner.supports_measured_profile();
+        let firmware = scanner.identity().identity.revision.to_owned();
+        scanner.release()?;
+        if !supported {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "No capture profile for the reported scanner model and firmware.",
+            ));
+        }
+        Ok(Self {
+            family: "Reflecta RPS family",
+            location: candidate.location.clone(),
+            model: "RPS 10M / PrimeFilm XAs family".into(),
+            firmware,
+            capabilities: ScannerCapabilities {
+                capture: true,
+                frame_transport: true,
+                fine_transport: true,
+                manual_focus: true,
+            },
+        })
+    }
+
+    pub fn scan(&self, path: &Path, focus: Option<u8>) -> io::Result<ExportReport> {
+        scan_rps_at(Some(&self.location), path, focus)
+    }
+    pub fn focus(&self, position: Option<u8>) -> io::Result<FocusReport> {
+        focus_rps_at(Some(&self.location), position)
+    }
+    pub fn move_film(&self, direction: FilmDirection) -> io::Result<FilmMove> {
+        move_rps_at(Some(&self.location), direction)
+    }
+    pub fn nudge(&self, direction: FilmDirection, steps: u8) -> io::Result<NudgeReport> {
+        nudge_rps_at(Some(&self.location), direction, steps)
+    }
+}
+
+pub fn inspect_scanner(location: &str) -> io::Result<ScannerSelection> {
+    reflecta_rps10m::transport::validate_usb_location(location)?;
+    let candidate = scanner_candidates()?
+        .into_iter()
+        .find(|candidate| candidate.location == location)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Selected USB location is no longer present.",
+            )
+        })?;
+    ScannerSelection::connect(&candidate)
+}
+
+fn open_rps(location: Option<&str>) -> io::Result<reflecta_rps10m::transport::IdentifiedScanner> {
+    use reflecta_rps10m::transport::Scanner;
+    match location {
+        Some(address) => Scanner::open_at(address),
+        None => Scanner::open_unique(),
+    }?
+    .identify()
+}
+
 /// Scan the current film gate and publish a new, sample-verified archival TIFF.
 pub fn scan_rps10m(path: &Path) -> io::Result<ExportReport> {
     scan_rps10m_with_focus(path, None)
 }
 
 pub fn scan_rps10m_with_focus(path: &Path, focus: Option<u8>) -> io::Result<ExportReport> {
+    scan_rps_at(None, path, focus)
+}
+pub fn scan_rps_at(
+    location: Option<&str>,
+    path: &Path,
+    focus: Option<u8>,
+) -> io::Result<ExportReport> {
     let output = prepare_output(path)?;
     let _operation = claim_operation()?;
-    let scanner = reflecta_rps10m::transport::Scanner::open_unique()?.identify()?;
+    let scanner = open_rps(location)?;
     let capture = reflecta_rps10m::acquisition::capture_current_frame_with_focus(scanner, focus)?;
     write_staged_tiff(
         &capture.frame,
@@ -205,10 +306,12 @@ pub struct FilmMove {
 }
 
 pub fn film_status_rps10m() -> io::Result<[u8; 8]> {
+    film_status_at(None)
+}
+
+pub fn film_status_at(location: Option<&str>) -> io::Result<[u8; 8]> {
     let _operation = claim_operation()?;
-    reflecta_rps10m::transport::Scanner::open_unique()?
-        .identify()?
-        .film_status()
+    open_rps(location)?.film_status()
 }
 
 #[derive(Debug, Serialize)]
@@ -239,8 +342,11 @@ pub struct ScanFocusReport {
 }
 
 pub fn focus_rps10m(position: Option<u8>) -> io::Result<FocusReport> {
+    focus_rps_at(None, position)
+}
+pub fn focus_rps_at(location: Option<&str>, position: Option<u8>) -> io::Result<FocusReport> {
     let _operation = claim_operation()?;
-    let scanner = reflecta_rps10m::transport::Scanner::open_unique()?.identify()?;
+    let scanner = open_rps(location)?;
     let focus = match position {
         Some(value) => scanner.set_focus(value)?,
         None => scanner.focus_status()?,
@@ -268,6 +374,13 @@ pub fn nudge_rps10m(direction: FilmDirection) -> io::Result<NudgeReport> {
 }
 
 pub fn nudge_rps10m_steps(direction: FilmDirection, steps: u8) -> io::Result<NudgeReport> {
+    nudge_rps_at(None, direction, steps)
+}
+pub fn nudge_rps_at(
+    location: Option<&str>,
+    direction: FilmDirection,
+    steps: u8,
+) -> io::Result<NudgeReport> {
     if steps == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -275,7 +388,7 @@ pub fn nudge_rps10m_steps(direction: FilmDirection, steps: u8) -> io::Result<Nud
         ));
     }
     let _operation = claim_operation()?;
-    let scanner = reflecta_rps10m::transport::Scanner::open_unique()?.identify()?;
+    let scanner = open_rps(location)?;
     let step = scanner
         .nudge_film_steps(direction.driver(), steps)
         .map_err(io::Error::other)?;
@@ -290,8 +403,11 @@ pub fn nudge_rps10m_steps(direction: FilmDirection, steps: u8) -> io::Result<Nud
 
 /// Issue one directional movement and report the device's raw status observations.
 pub fn move_rps10m(direction: FilmDirection) -> io::Result<FilmMove> {
+    move_rps_at(None, direction)
+}
+pub fn move_rps_at(location: Option<&str>, direction: FilmDirection) -> io::Result<FilmMove> {
     let _operation = claim_operation()?;
-    let scanner = reflecta_rps10m::transport::Scanner::open_unique()?.identify()?;
+    let scanner = open_rps(location)?;
     let receipt = scanner
         .move_film(direction.driver())
         .map_err(io::Error::other)?;
@@ -560,6 +676,37 @@ fn write_staged_tiff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_reports_candidates_and_never_grants_hardware_capabilities() {
+        let device = |vendor_id, product_id, location: &str| UsbDevice {
+            vendor_id,
+            product_id,
+            product_name: Some("Scanner".into()),
+            location: location.into(),
+        };
+        let candidates = classify_usb_devices(vec![
+            device(0x05e3, 0x0144, "bus:2"),
+            device(0x04b8, 0x0151, "bus:1"),
+            device(0x1234, 0x0144, "bus:3"),
+        ]);
+        assert_eq!(candidates.len(), 2);
+        let epson = &candidates[0];
+        let reflecta = &candidates[1];
+        assert_eq!(epson.location, "bus:1");
+        assert_eq!(reflecta.usb_id, "05e3:0144");
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| !candidate.capture_available)
+        );
+        assert!(!epson.capture_requires_identification);
+        assert!(reflecta.capture_requires_identification);
+        assert_eq!(
+            ScannerSelection::connect(epson).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
 
     #[test]
     fn full_precision_pixels_provenance_and_no_clobber() {

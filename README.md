@@ -2,9 +2,9 @@
 
 SilverCraft is a private Rust and egui workbench for preserving film from older slide and negative scanners. The first target is the reflecta RPS 10M, followed by the Epson Perfection V850 Pro. SilverCraft is a working name.
 
-SilverCraft 0.1.0 scans the current film gate on the bench-tested reflecta RPS 10M at 1250 ppi. Open **Capture → Scan current frame…** to save one uncorrected 16-bit RGB TIFF. **Next frame** and **Previous frame** step through the loaded strip. Check the gate between steps, especially near a strip end. **Open TIFFs…** lets you select multiple captures and switch between them in the Frames sidebar. **Inspect → Negative to positive** changes only the preview.
+SilverCraft 0.1.0 scans the current film gate on the bench-tested reflecta RPS 10M at 1250 ppi. In **Capture**, choose **Scan frame…** to save an uncorrected 16-bit RGB TIFF. The **Position & focus** workspace offers whole-frame transport, fine positioning, and manual focus. Check the gate between steps, especially near a strip end. **Open TIFFs…** opens multiple captures. Select a frame by name and choose **Inspect → Positive proof** to preview a negative as a positive. **Export** saves the archival TIFF with its original samples.
 
-![SilverCraft workbench showing the detected USB bridge and a synthetic negative](docs/media/scan-workspace.png)
+[Earlier workbench prototype with a synthetic frame](docs/media/scan-workspace.png) · [Current desktop design](DESIGN.md)
 
 ## Run locally
 
@@ -19,6 +19,8 @@ cargo run --locked -- view frame-01.tif
 ```
 
 `silvercraft film-status-rps10m` reads the eight-byte hardware status without moving film. `silvercraft move-rps10m next` requests one movement toward the next frame. Exposed frame numbering and transport distance depend on loading and strip position. Capture and movement are explicit, separate operations.
+
+Start a hardware session from **Capture**. Refresh the device list, select the intended scanner, then choose **Connect**. Available controls follow the verified driver profile. A disconnected workstation can still open and inspect TIFFs. The CLI accepts `--device <location>` before a scanner command. MCP tools accept the optional `location` returned by `list_devices`. Use `inspect_scanner` to verify a single source.
 
 For manual focus, open **Position & focus** or run `silvercraft scan-rps10m frame-01.tif --focus 15`. The loaded bench unit accepts positions 1 through 30. A manual scan sets the chosen position before acquisition and records the focus readback. Fine positioning uses `silvercraft nudge-rps10m next 1` or `previous`. Each motor step is nominally 0.106 mm. Check the visible border in a scan to measure its optical effect. Select a step count for one request to correct a larger offset.
 
@@ -47,4 +49,4 @@ Use the same binary as an MCP stdio server. Pick an existing directory for expor
 
 Have a film scanner, a negative converter, or an ARM machine? A reproducible device observation or a second-reader TIFF test will help establish what works. Choose an issue with the **help wanted** label or propose a focused hardware test. Private collaborators can participate now. Public contributions open with the first public preview. [Contributor guide](CONTRIBUTING.md) · [First milestone](https://github.com/Maierhofer-Technology/SilverCraft/milestone/1) · [Support the project on Ko-fi](https://ko-fi.com/maierhofertechnology)
 
-[Next session](TODO.md) · [Roadmap](ROADMAP.md) · [Architecture and driver repositories](docs/architecture.md) · [Builds and reviews](docs/ci.md) · [Name and clean-room research](docs/research.md) · [Apache License 2.0](LICENSE)
+[Design guide](DESIGN.md) · [Next session](TODO.md) · [Roadmap](ROADMAP.md) · [Architecture and driver repositories](docs/architecture.md) · [Builds and reviews](docs/ci.md) · [Name and clean-room research](docs/research.md) · [Apache License 2.0](LICENSE)

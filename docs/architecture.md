@@ -33,3 +33,14 @@ cargo test --locked
 ```
 
 Record the canonical SHA in the integration pull request. The app repository's tree at that prefix should equal the canonical commit's tree after synchronization. Use the same procedure with the corresponding paths for the shared interface and Epson.
+
+
+## On-demand driver packages
+
+Proposed for a later release. The v0.1.0 app bundles the measured reflecta backend and Epson discovery. The capture workspace lists attached candidates and binds a selection to its current USB location. The driver checks the device identity again on each operation. Open TIFFs remain available while disconnected.
+
+In the proposed scanner manager, select a detected unit or search by manufacturer and model. Show the matching driver, maintained version, platform support, download size, and capabilities. Distinguish **Installed**, **Available to install**, **Discovery only**, and **No compatible driver**. Only advertise capture, strip transport, fine positioning, manual focus, infrared, or feeder controls that the identified unit and loaded driver report.
+
+A small signed catalog maps stable driver IDs to model match rules, supported firmware, protocol versions and signed packages for the current OS and CPU. Keep the Rust crates as independently testable backends. Ship a driver as a user-space helper process with a versioned local protocol. Pass image planes through a bounded file or binary channel and send device information, progress, and structured errors through the control channel. This lets the main app and installed backends update independently across Rust toolchains. [Rust ABI](https://doc.rust-lang.org/reference/items/external-blocks.html#abi)
+
+Install only the selected package into the user's application-data directory. Verify the publisher signature, hash, and protocol compatibility before activating it. Keep the previous version until the replacement passes a startup check. Failed downloads, removal, and upgrades must leave archived TIFFs accessible. Offline inspection and installed drivers must work without the catalog service. Platform USB access is diagnosed separately, including the WinUSB binding on Windows and device-node permissions on Linux. [nusb platform support](https://docs.rs/nusb/0.2.9/nusb/#platform-support)

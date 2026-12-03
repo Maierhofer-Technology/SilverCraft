@@ -14,6 +14,10 @@ SilverCraft preserves film scanner samples for later development. Start with the
 - Update the canonical driver repository first and synchronize its subtree under drivers/. Keep the shared interface and backend working together in a fresh checkout. See docs/architecture.md.
 - Use GitHub issues and milestones as the task queue. An agent may implement and test a change. The maintainer decides hardware-support claims, merges, and releases. Keep all four repositories and build artifacts private during prototype work. A successful CI run does not trigger a publication or crates.io upload.
 
+## Desktop design
+
+Use [DESIGN.md](DESIGN.md) for the application shell, workspace controls, scanner selection, Settings and image inspection. The maintainer authorizes direct reuse of their TerraCraft UI code. The independent protocol implementation rules above apply to scanner acquisition.
+
 ## Local disk usage
 
 Check free disk space before building or downloading release artifacts on the maintainer's Mac. Reuse an existing target directory and the hosted release builds. Download only the artifact needed for installation or verification. After the last verification, delete the task's local Cargo build products, temporary build and test directories, unpacked staging copies, and redundant release downloads. Verify the recovered space. Preserve installed applications, source checkouts, private film captures, and build caches shared with other projects.

@@ -13,6 +13,8 @@ const USAGE: &str = "SilverCraft
   silvercraft focus-rps10m [1..30]         Read or set manual focus
   silvercraft nudge-rps10m <next|previous> [steps]   Adjust film registration
   silvercraft film-status-rps10m           Read the scanner state without moving film
+  silvercraft inspect-scanner <location>   Identify one source and report capabilities
+  silvercraft --device <location> <scanner command>  Address one listed USB device
   silvercraft list-devices                 List USB scanner family candidates as JSON
   silvercraft export-replay <new.tif>      Save and verify a synthetic 16-bit RGB frame
   silvercraft export-rgb16le <width> <height> <input.raw> <new.tif>
@@ -56,21 +58,66 @@ fn number(value: &OsStr, maximum: u8) -> io::Result<u8> {
         })
 }
 
+fn usb_location(value: &OsStr) -> io::Result<&str> {
+    let location = value
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid USB location."))?;
+    reflecta_rps10m::transport::validate_usb_location(location)?;
+    Ok(location)
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match args.as_slice() {
+    let (location, command_args) = match args.as_slice() {
+        [flag, location, rest @ ..] if flag == OsStr::new("--device") => {
+            if !matches!(
+                rest.first().and_then(|a| a.to_str()),
+                Some(
+                    "scan-rps10m"
+                        | "move-rps10m"
+                        | "focus-rps10m"
+                        | "nudge-rps10m"
+                        | "film-status-rps10m"
+                )
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--device needs a scanner command.",
+                )
+                .into());
+            }
+            (Some(usb_location(location)?), rest)
+        }
+        rest => (None, rest),
+    };
+    match command_args {
+        [command, location] if command == OsStr::new("inspect-scanner") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::inspect_scanner(usb_location(
+                    location
+                )?)?)?
+            );
+        }
         [] => desktop::launch(Vec::new())?,
         [command, paths @ ..] if command == OsStr::new("view") && !paths.is_empty() => {
             desktop::launch(paths.iter().map(PathBuf::from).collect())?
         }
         [command, path] if command == OsStr::new("scan-rps10m") => println!(
             "{}",
-            serde_json::to_string_pretty(&silvercraft::scan_rps10m(Path::new(path))?)?
+            serde_json::to_string_pretty(&silvercraft::scan_rps_at(
+                location,
+                Path::new(path),
+                None
+            )?)?
         ),
         [command, step] if command == OsStr::new("move-rps10m") => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&silvercraft::move_rps10m(direction(step)?)?)?
+                serde_json::to_string_pretty(&silvercraft::move_rps_at(
+                    location,
+                    direction(step)?
+                )?)?
             );
         }
         [command, path, flag, position]
@@ -78,7 +125,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&silvercraft::scan_rps10m_with_focus(
+                serde_json::to_string_pretty(&silvercraft::scan_rps_at(
+                    location,
                     Path::new(path),
                     Some(number(position, 30)?)
                 )?)?
@@ -88,7 +136,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let position = value.first().map(|value| number(value, 30)).transpose()?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&silvercraft::focus_rps10m(position)?)?
+                serde_json::to_string_pretty(&silvercraft::focus_rps_at(location, position)?)?
             );
         }
         [command, step, count @ ..]
@@ -101,14 +149,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(1);
             println!(
                 "{}",
-                serde_json::to_string_pretty(&silvercraft::nudge_rps10m_steps(
+                serde_json::to_string_pretty(&silvercraft::nudge_rps_at(
+                    location,
                     direction(step)?,
                     count
                 )?)?
             );
         }
         [command] if command == OsStr::new("film-status-rps10m") => {
-            println!("{:02x?}", silvercraft::film_status_rps10m()?);
+            println!("{:02x?}", silvercraft::film_status_at(location)?);
         }
         [command] if command == OsStr::new("--help") || command == OsStr::new("-h") => {
             println!("{USAGE}")

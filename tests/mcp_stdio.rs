@@ -41,9 +41,56 @@ fn discover_and_export_over_stdio() {
     let tools = tools["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| tool["name"] == "export_replay"));
     assert!(tools.iter().any(|tool| tool["name"] == "list_devices"));
-    for name in ["scan_current_frame", "move_film", "focus", "nudge_film"] {
-        assert!(tools.iter().any(|tool| tool["name"] == name));
+    for name in [
+        "inspect_scanner",
+        "scan_current_frame",
+        "move_film",
+        "focus",
+        "nudge_film",
+    ] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        let schema = &tool["inputSchema"];
+        assert!(
+            schema["properties"].get("location").is_some(),
+            "{name}: {schema}"
+        );
+        let location_required = schema["required"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|field| field == "location"));
+        assert_eq!(
+            location_required,
+            name == "inspect_scanner",
+            "{name}: {schema}"
+        );
     }
+    // An invalid explicit address must never fall back to a real attached scanner.
+    for (offset, (name, mut args)) in [
+        ("inspect_scanner", json!({})),
+        ("scan_current_frame", json!({"filename":"unclaimed.tif"})),
+        ("move_film", json!({"direction":"next"})),
+        ("nudge_film", json!({"direction":"previous","steps":1})),
+        ("focus", json!({"position":15})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = offset + 6;
+        args["location"] = json!("invalid-location");
+        send(
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
+        );
+        let result = receive();
+        assert_eq!(result["id"], id);
+        assert_eq!(result["result"]["isError"], true, "{name}: {result}");
+        assert!(
+            result["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("USB location"),
+            "{name}: {result}"
+        );
+    }
+    assert!(!directory.path().join("unclaimed.tif").exists());
     for (id, name, fails) in [
         (3, "target.tiff", false),
         (4, "target.tiff", true),
