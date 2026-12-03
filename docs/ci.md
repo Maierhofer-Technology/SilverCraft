@@ -20,6 +20,8 @@ During private development, standard runners draw from the organization's includ
 
 Push the reviewed commit and its matching version tag. Dispatch **Desktop builds** on that tag with hosted machines and `publish_release=true`. The release job checks the tag and Cargo version, packages all six native artifacts, and verifies all uploaded SHA-256 digests before publishing in the SilverCraft repository. Download the matching architecture and verify it against `SHA256SUMS`. The current Intel Mac uses `x86_64-apple-darwin`.
 
+The matrix creates macOS DMGs with an Applications link, per-user NSIS Windows installers, and native-architecture Debian packages. Portable archives are retained. The app and scanner workers use separate version numbers. Publish a driver update from `reflecta-rps10m-vX.Y.Z` after merging its canonical subtree. Driver-only releases do not replace the latest app release. The update dialog follows the stable release channel and verifies the installer digest before offering it. [SolidCraft release workflow reference](https://github.com/tangency-labs/solidcraft/blob/main/docs/releasing.md)
+
 ## PC2021 and mac-mini-m4
 
 At bootstrap GitHub reported zero available repository runners. TerraCraft's PC2021 build environment runs under Linux x86-64 in WSL2/Docker. Its existing registration is for GitLab. Both machines were reachable by SSH. PC2021's dedicated WSL service account requires its own access. The Mac mini's existing login is a personal administrator account, so a separate standard build account or prepared VM is needed there. SilverCraft can use PC2021 for native Linux x86-64 artifacts and mac-mini-m4 for macOS ARM64 once they are registered with GitHub.

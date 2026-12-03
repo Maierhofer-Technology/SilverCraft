@@ -1,12 +1,13 @@
 //! Scanner discovery and lossless exports shared by the desktop, CLI, and MCP.
 use std::{
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
 
 use reflecta_rps10m::calibration::{SENSOR_COLUMNS, ShadingCalibration};
+use reflecta_rps10m::worker::{self, Command as DriverCommand, Reply as DriverReply};
 use scanner_interface::{RawFrame, UsbDevice, list_usb_devices};
 use serde::Serialize;
 use tiff::{
@@ -16,6 +17,7 @@ use tiff::{
     tags::Tag,
 };
 
+pub mod driver_packages;
 pub mod mcp;
 pub mod metadata;
 
@@ -226,6 +228,8 @@ pub struct ScannerSelection {
     pub model: String,
     pub firmware: String,
     pub capabilities: ScannerCapabilities,
+    #[serde(skip)]
+    worker: Option<driver_packages::Installed>,
 }
 
 impl ScannerSelection {
@@ -258,26 +262,142 @@ impl ScannerSelection {
                 fine_transport: true,
                 manual_focus: true,
             },
+            worker: None,
+        })
+    }
+
+    pub fn connect_packaged(
+        candidate: &ScannerCandidate,
+        worker: driver_packages::Installed,
+    ) -> io::Result<Self> {
+        if candidate.usb_id != "05e3:0144" {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "No scanner package for this USB family.",
+            ));
+        }
+        let firmware = match driver_call(&worker, &candidate.location, DriverCommand::Identify)?.0 {
+            DriverReply::Identity { firmware } => firmware,
+            _ => return Err(unexpected_driver_reply()),
+        };
+        Ok(Self {
+            family: "Reflecta RPS family",
+            location: candidate.location.clone(),
+            model: "RPS 10M / PrimeFilm XAs family".into(),
+            firmware,
+            capabilities: ScannerCapabilities {
+                capture: true,
+                frame_transport: true,
+                fine_transport: true,
+                manual_focus: true,
+            },
+            worker: Some(worker),
         })
     }
 
     pub fn scan(&self, path: &Path, focus: Option<u8>) -> io::Result<ExportReport> {
-        scan_rps_at(Some(&self.location), path, focus)
+        let output = prepare_output(path)?;
+        write_capture(&self.capture(focus)?, path, output)
     }
     /// Acquires the verified optical profile and reduces the result in memory.
     pub fn preview(&self, focus: Option<u8>) -> io::Result<RawFrame> {
-        let capture = capture_rps(Some(&self.location), focus)?;
+        let capture = self.capture(focus)?;
         reduce_preview(&capture.frame)
     }
+    fn capture(&self, focus: Option<u8>) -> io::Result<reflecta_rps10m::acquisition::CurrentFrame> {
+        let Some(worker) = &self.worker else {
+            return capture_rps(Some(&self.location), focus);
+        };
+        let (reply, plane) = driver_call(worker, &self.location, DriverCommand::Capture { focus })?;
+        match reply {
+            DriverReply::Capture(header) => header.decode(&plane),
+            _ => Err(unexpected_driver_reply()),
+        }
+    }
     pub fn focus(&self, position: Option<u8>) -> io::Result<FocusReport> {
-        focus_rps_at(Some(&self.location), position)
+        let Some(worker) = &self.worker else {
+            return focus_rps_at(Some(&self.location), position);
+        };
+        match driver_call(worker, &self.location, DriverCommand::Focus { position })?.0 {
+            DriverReply::Focus { reading } => Ok(reading.into()),
+            _ => Err(unexpected_driver_reply()),
+        }
     }
     pub fn move_film(&self, direction: FilmDirection) -> io::Result<FilmMove> {
-        move_rps_at(Some(&self.location), direction)
+        let Some(worker) = &self.worker else {
+            return move_rps_at(Some(&self.location), direction);
+        };
+        let next = matches!(direction, FilmDirection::Next);
+        match driver_call(worker, &self.location, DriverCommand::Move { next })?.0 {
+            DriverReply::Motion {
+                before,
+                after,
+                confirmed,
+            } => Ok(FilmMove {
+                direction,
+                expected_index_reported: confirmed,
+                status_before: before,
+                status_after: after,
+            }),
+            _ => Err(unexpected_driver_reply()),
+        }
     }
     pub fn nudge(&self, direction: FilmDirection, steps: u8) -> io::Result<NudgeReport> {
-        nudge_rps_at(Some(&self.location), direction, steps)
+        let Some(worker) = &self.worker else {
+            return nudge_rps_at(Some(&self.location), direction, steps);
+        };
+        let next = matches!(direction, FilmDirection::Next);
+        match driver_call(worker, &self.location, DriverCommand::Nudge { next, steps })?.0 {
+            DriverReply::Motion { before, after, .. } => Ok(NudgeReport {
+                direction,
+                steps,
+                nominal_step_mm: reflecta_rps10m::film_nudge::NOMINAL_STEP_MM,
+                status_before: before,
+                status_after: after,
+            }),
+            _ => Err(unexpected_driver_reply()),
+        }
     }
+}
+
+fn unexpected_driver_reply() -> io::Error {
+    io::Error::other("The scanner driver replied to a different operation.")
+}
+
+fn driver_call(
+    installed: &driver_packages::Installed,
+    location: &str,
+    operation: DriverCommand,
+) -> io::Result<(DriverReply, Vec<u8>)> {
+    use std::process::{Command, Stdio};
+    let _operation = DEVICE_OPERATIONS.claim(Some(location))?;
+    let mut request = serde_json::to_vec(&worker::Request {
+        protocol: worker::PROTOCOL,
+        location,
+        operation,
+    })
+    .map_err(io::Error::other)?;
+    request.push(b'\n');
+    let mut child = Command::new(installed.verified_executable()?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let sent = child
+        .stdin
+        .take()
+        .expect("piped driver request")
+        .write_all(&request);
+    let output = child.wait_with_output()?;
+    sent?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "The scanner driver stopped with {}.",
+            output.status
+        )));
+    }
+    let (reply, plane) = worker::decode_reply(&output.stdout)?;
+    Ok((reply, plane.to_vec()))
 }
 
 pub fn inspect_scanner(location: &str) -> io::Result<ScannerSelection> {
@@ -318,6 +438,14 @@ pub fn scan_rps_at(
 ) -> io::Result<ExportReport> {
     let output = prepare_output(path)?;
     let capture = capture_rps(location, focus)?;
+    write_capture(&capture, path, output)
+}
+
+fn write_capture(
+    capture: &reflecta_rps10m::acquisition::CurrentFrame,
+    path: &Path,
+    output: tempfile::NamedTempFile,
+) -> io::Result<ExportReport> {
     write_staged_tiff(
         &capture.frame,
         path,
@@ -406,6 +534,17 @@ pub struct FocusReport {
     pub relative_index: u8,
 }
 
+impl From<reflecta_rps10m::focus::FocusStatus> for FocusReport {
+    fn from(reading: reflecta_rps10m::focus::FocusStatus) -> Self {
+        Self {
+            current: reading.current,
+            minimum: reading.minimum,
+            maximum: reading.maximum,
+            relative_index: reading.relative_index,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ScanFocusReport {
     pub requested: u8,
@@ -426,12 +565,7 @@ pub fn focus_rps_at(location: Option<&str>, position: Option<u8>) -> io::Result<
         Some(value) => scanner.set_focus(value)?,
         None => scanner.focus_status()?,
     };
-    Ok(FocusReport {
-        current: focus.current,
-        minimum: focus.minimum,
-        maximum: focus.maximum,
-        relative_index: focus.relative_index,
-    })
+    Ok(focus.into())
 }
 
 impl FilmDirection {

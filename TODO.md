@@ -8,7 +8,7 @@ Start with a user-loaded strip and one **Scan strip** action. Detect the leader 
 
 ## Following work
 
-- Add a scanner driver catalog and in-app, user-selected installation. Start with one independently packaged backend, verify installation on all six platform targets, and test offline startup, update, rollback and removal. See [driver packages](docs/architecture.md#on-demand-driver-packages).
+- Exercise driver package installation and update on all operating systems. Add a second model and user-visible driver removal and rollback. See [driver packages](docs/architecture.md#driver-packages).
 - Measure the full 1250 ppi sensor width. The current 1775-pixel gate can trim a fraction of a millimeter from a wide exposure. Verify the wider window, calibration mask and first and last samples with a resolution target.
 - Compare manual focus positions on a target across the film plane. The unit returns to position 0 after acquisition. Characterize autofocus separately and measure fine transport in both directions, including backlash and behavior near strip ends.
 - Verify maximum-resolution acquisition, mounted slides, and interrupted acquisition recovery. Record repeatability on a second machine and physical Windows and Linux USB bindings.

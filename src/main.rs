@@ -9,6 +9,7 @@ const USAGE: &str = "SilverCraft
   silvercraft                              Open the scan workspace
   silvercraft view <frame.tif>…             Open RGB16 TIFFs in the scan workspace
   silvercraft project <folder>             Inspect a SilverCraft project folder
+  silvercraft install-rps-driver          Install or update the reflecta RPS 10M driver
   silvercraft scan-rps10m <new.tif> [--focus 1..30]  Scan the current film gate at 1250 ppi
   silvercraft move-rps10m <next|previous>  Request one relative film-frame step
   silvercraft focus-rps10m [1..30]         Read or set manual focus
@@ -101,6 +102,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         [] => desktop::launch(Vec::new(), None)?,
+        [command] if command == OsStr::new("install-rps-driver") => {
+            println!("{}", desktop::install_rps_driver()?);
+        }
         [command, folder] if command == OsStr::new("project") => {
             desktop::launch(Vec::new(), Some(PathBuf::from(folder)))?
         }

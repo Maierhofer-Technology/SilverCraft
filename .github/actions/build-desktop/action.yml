@@ -17,8 +17,11 @@ runs:
         NATIVE_TARGET: ${{ inputs.target }}
       run: |
         cargo build --locked --release --target "$NATIVE_TARGET" --bin silvercraft
+        CARGO_TARGET_DIR="$PWD/target" cargo build --locked --release --target "$NATIVE_TARGET" \
+          --manifest-path drivers/reflecta-rps10m/Cargo.toml --bin silvercraft-reflecta-rps10m
         executable=silvercraft
-        if [[ "$RUNNER_OS" == Windows ]]; then executable=silvercraft.exe; fi
+        suffix=""
+        if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; executable=silvercraft.exe; fi
         bin_dir="target/$NATIVE_TARGET/release"
         fixture_dir="$(mktemp -d)"
         trap 'rm -rf -- "$fixture_dir"' EXIT
@@ -26,6 +29,15 @@ runs:
         test -s "$fixture_dir/negative.tif"
         artifact_dir="target/artifacts/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$NATIVE_TARGET"
         mkdir -p "$artifact_dir"
+        worker="$bin_dir/silvercraft-reflecta-rps10m$suffix"
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          codesign --force --sign - "$worker"
+          codesign --verify --strict "$worker"
+        fi
+        protocol=$("$worker" --protocol)
+        test "$protocol" = 1
+        driver_version=$("$worker" --version)
+        cp "$worker" "$artifact_dir/silvercraft-reflecta-rps10m-v$driver_version-p$protocol-$NATIVE_TARGET$suffix"
         case "$RUNNER_OS" in
           Windows)
             cp "$bin_dir/$executable" LICENSE packaging/third-party-notices.txt "$artifact_dir/"
@@ -34,10 +46,12 @@ runs:
             bash packaging/macos-bundle.sh "$bin_dir/$executable" "$fixture_dir/SilverCraft.app"
             codesign --verify --deep --strict "$fixture_dir/SilverCraft.app"
             ditto -c -k --keepParent "$fixture_dir/SilverCraft.app" "$artifact_dir/silvercraft-$NATIVE_TARGET.zip"
+            bash packaging/macos-dmg.sh "$fixture_dir/SilverCraft.app" "$artifact_dir/silvercraft-$NATIVE_TARGET.dmg"
             ;;
           Linux)
             cp LICENSE packaging/third-party-notices.txt "$fixture_dir/"
             tar -czf "$artifact_dir/silvercraft-$NATIVE_TARGET.tar.gz" -C "$bin_dir" "$executable" -C "$fixture_dir" LICENSE third-party-notices.txt
+            cp "$bin_dir/$executable" "$artifact_dir/"
             ;;
         esac
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

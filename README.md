@@ -8,7 +8,15 @@ SilverCraft brings older film and slide scanners back into a modern workflow. It
 
 ## Install
 
-Choose the package for your operating system and CPU from the release. Packages are built for x86-64 and ARM64 on macOS, Windows, and Linux. Each release includes SHA-256 checksums. The macOS ZIP contains an ad-hoc-signed app bundle for local testing. Linux uses X11 or XWayland.
+[Download the installer for your operating system and CPU](https://github.com/Maierhofer-Technology/SilverCraft/releases/latest).
+
+| System | Install | Portable download |
+| --- | --- | --- |
+| macOS | Open the Intel or Apple Silicon DMG and drag SilverCraft to Applications. The app bundle is ad-hoc signed. | ZIP |
+| Windows | Run the x86-64 or ARM64 Setup executable to install for your user account. | ZIP |
+| Linux | Install the AMD64 or ARM64 Debian package on a compatible system such as Ubuntu 24.04. The desktop uses X11 or XWayland. | TAR.GZ |
+
+Verify packages with the release's `SHA256SUMS`. SilverCraft checks for a newer stable app release at startup when enabled in Settings. Use **File → Check for updates…** to check manually. The app downloads and verifies the matching installer, then opens it on your request.
 
 | Scanner | Current support |
 | --- | --- |
@@ -18,11 +26,11 @@ Choose the package for your operating system and CPU from the release. Packages 
 
 ## Scan and organize a roll
 
-1. On **Choose a scanner**, click **Refresh USB** and select the unit by USB location. Press **Command+T** on macOS or **Ctrl+T** on Windows and Linux to start another scanner session. Each tab keeps its own scanner, controls, and project folder.
+1. On **Choose a scanner**, click **Refresh USB** and select the unit by USB location. Use **Scanner drivers…** to install the reflecta RPS 10M worker. Search by model, short name, or USB ID. Driver updates are separate from app updates. Press **Command+T** on macOS or **Ctrl+T** on Windows and Linux to start another scanner session. Each tab keeps its own scanner, controls, and project folder.
 2. In **Position & focus**, align the film gate, set focus, and make a **Preview scan**. The first release draws a reduced in-memory preview from the verified 1250 ppi optical profile.
-3. In **Capture**, set a project folder, filename prefix, and next number. For example, a prefix of `2026-08 Verona Leica M2 FP4` yields `2026-08 Verona Leica M2 FP4 - 001.tiff`. **Scan frame** writes and verifies the current frame at full captured resolution.
+3. In **Capture**, set a project folder, filename prefix, and next number. For example, a prefix of `2026-08 Verona Leica M2 FP4` yields `2026-08 Verona Leica M2 FP4 - 001.tiff`. **Scan frame** writes and verifies the current frame at full captured resolution. **Save folder settings** saves these settings, manual focus, and the fine-positioning step count in `SilverCraft.toml`.
 4. In **Inspect**, use ↑ and ↓ to step through SilverCraft-generated `.tiff` files in the folder. **Density** reads relative RGB optical density over the original transmission samples. **Edit frames…** assigns an estimated analog capture date, renames or numbers one or all project frames, and can increment a complete timestamp by a fixed interval.
-5. In **Export**, save a copy of the archived TIFF. **Open project…** lets you review a folder offline. **Open TIFFs…** opens individual RGB16 files, including legacy `.tif` scans.
+5. In **Export**, save a copy of the archived TIFF. **Open Folder** lets you review a folder offline. **Open TIFFs…** opens individual RGB16 files, including legacy `.tif` scans.
 
 ## Help bring another scanner back
 
@@ -30,7 +38,7 @@ You can contribute a compatible-model report, test a package, document a repeata
 
 ## Build and automate
 
-The desktop, CLI, and MCP server use the same Rust acquisition and TIFF code. This checkout includes the scanner crates.
+The desktop runs the installed reflecta worker for USB operations. The CLI and MCP server also provide the in-process Rust acquisition path for development. Both paths use the same capture code and TIFF writer. This checkout includes the scanner crates. Network downloads use curl.
 
 ```sh
 cargo run --locked

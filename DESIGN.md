@@ -13,7 +13,7 @@ Follow the TerraCraft desktop layout. Use a slim charcoal app bar at the top for
 
 ## Source, connection, and capabilities
 
-Use the KOMPASS start layout for scanner selection, with a left navigation rail and USB device cards in the main area. **Refresh USB** lists candidates with individual bus addresses. Command+T or Ctrl+T opens a new tab at this picker. A tab binds to one explicit device and retains its own project and operation state. Show the confirmed model and the operations its driver supports for that device and current medium. For an unverified mode, show the reason the action is unavailable. On disconnect, update the status and keep open TIFFs accessible. Opening an existing file or synthetic replay requires no hardware action. Label synthetic data in the grid, detail view, and export.
+Follow the KOMPASS start layout for scanner selection. Keep the product identity and Settings in a left navigation rail. Use large action cards for USB refresh, opening a scan folder, and opening TIFFs. List individual devices below the actions, with their USB addresses and connection state. Command+T or Ctrl+T opens a new tab at this picker. A tab binds to one explicit device and retains its own project and operation state. Show the confirmed model and the operations its driver supports for that device and current medium. For an unverified mode, show the reason the action is unavailable. On disconnect, update the status and keep open TIFFs accessible. Opening an existing file or synthetic replay requires no hardware action. Label synthetic data in the preview and export.
 
 ## Appearance and interaction
 
@@ -30,11 +30,12 @@ The four Craft repositories use different documentation paths. SilverCraft keeps
 | Reference | What it documents | Source checked |
 |---|---|---|
 | TerraCraft 0.5.0 | App bar, floating ribbon, bottom status, and draft-based Settings | Maintainer checkout `gnss/plan-studio`, tag `v0.5.0` (`c316d31`), `src/main.rs`, `src/workbench_ui.rs`, and `src/settings_ui.rs` |
+| KOMPASS | Start-page navigation rail and action cards | Maintainer checkout `kompass/workbench`, commit `12f9823`, `src/workspace.rs` and `docs/images/v0.4-start.png` |
 | SolidCraft | Commands grouped by task in ribbon sections | [docs/ribbon-layout.md](https://github.com/tangency-labs/solidcraft/blob/3161556097de07f23d4fe370d871edf29a3c9c79/docs/ribbon-layout.md) |
 | PdfCraft | A UI checklist records observed behavior, implementation status, and gaps | [docs/ui-parity.md](https://github.com/storytold/pdfcraft/blob/1f262934822557831b5f6a8fb81a95516a74fab5/docs/ui-parity.md) |
 | LightCraft | Grid, detail, filmstrip, and image zoom are documented as distinct interactions | [docs/ui-parity.md](https://github.com/storytold/lightcraft/blob/41bba7b486dd5064bebdbe82f229f0de81d61872/docs/ui-parity.md) |
 | PhotoCraft | Shared visual tokens, text contrast, and handling labels in narrow panels | [docs/ui-design.md](https://github.com/storytold/photocraft/blob/2de7eb5779839b83bd7aace63d9e8033313d8015/docs/ui-design.md) |
 
-Keep **Ko-fi** and **New issue** independently accessible in the top bar. The latter opens the project’s issue template chooser. The planned scanner manager shows installed and available model-specific driver packages before offering installation.
+Keep **Ko-fi** and **New issue** independently accessible in the top bar. The latter opens the project’s issue template chooser. The scanner manager shows installed and available model-specific driver packages and searches model names, aliases, and USB IDs. The update dialog shows the available app version before downloading the installer.
 
 Use synthetic fixtures for shared screenshots and design reviews. Keep scanner-owner photographs and traces private.

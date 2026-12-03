@@ -1,8 +1,11 @@
 mod density;
+mod folder;
 mod frame_editor;
 mod naming;
+mod packages;
 mod ribbon;
 mod settings;
+mod start;
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, TextureHandle, Ui, pos2, vec2,
@@ -66,6 +69,26 @@ pub fn launch(paths: Vec<PathBuf>, folder: Option<PathBuf>) -> eframe::Result {
     )
 }
 
+pub fn install_rps_driver() -> io::Result<String> {
+    let store = packages::driver_store()?;
+    let available = store.check()?.ok_or_else(|| {
+        io::Error::other("No compatible reflecta scanner driver package is available.")
+    })?;
+    if let Some(installed) = store.installed()?
+        && !silvercraft::driver_packages::update_available(&installed.package, &available)
+    {
+        return Ok(format!(
+            "reflecta RPS 10M driver v{} is installed.",
+            installed.package.version
+        ));
+    }
+    let installed = store.install(available)?;
+    Ok(format!(
+        "Installed reflecta RPS 10M driver v{}.",
+        installed.package.version
+    ))
+}
+
 #[derive(Default)]
 enum FrameSource {
     #[default]
@@ -79,8 +102,7 @@ struct Workspace {
     frame: RawFrame,
     shading: Option<ShadingCalibration>,
     folder: Option<PathBuf>,
-    capture_prefix: String,
-    next_number: u32,
+    folder_settings: folder::FolderSettings,
     files: Vec<PathBuf>,
     loose_files: Vec<PathBuf>,
     source: FrameSource,
@@ -100,9 +122,7 @@ struct Workspace {
     frame_editor: Option<frame_editor::Dialog>,
     analog_date: Option<String>,
     focus_input: u8,
-    scan_focus: Option<u8>,
     reported_focus: Option<u8>,
-    nudge_steps: u8,
     status: String,
 }
 
@@ -110,6 +130,7 @@ struct SilverCraft {
     tabs: Vec<Workspace>,
     active: usize,
     settings: settings::Settings,
+    packages: packages::Packages,
     icon: TextureHandle,
     link_sender: Sender<(&'static str, io::Result<()>)>,
     link_receiver: Receiver<(&'static str, io::Result<()>)>,
@@ -145,10 +166,12 @@ impl SilverCraft {
             egui::TextureOptions::LINEAR,
         );
         let (link_sender, link_receiver) = mpsc::channel();
+        let packages = packages::Packages::new(ctx, settings.preferences().check_app_updates);
         Self {
             tabs: vec![tab],
             active: 0,
             settings,
+            packages,
             icon,
             link_sender,
             link_receiver,
@@ -182,8 +205,7 @@ impl Workspace {
         let (texture, histogram) = Self::texture(ctx, &frame, false, None);
         Self {
             folder: None,
-            capture_prefix: "Frame".into(),
-            next_number: 1,
+            folder_settings: folder::FolderSettings::default(),
             files: Vec::new(),
             loose_files: Vec::new(),
             source: FrameSource::Empty,
@@ -205,9 +227,7 @@ impl Workspace {
             frame_editor: None,
             analog_date: None,
             focus_input: 1,
-            scan_focus: None,
             reported_focus: None,
-            nudge_steps: 1,
             status: String::new(),
         }
     }
@@ -283,7 +303,8 @@ impl Workspace {
             .and_then(|folder| project_frames(&folder).map(|files| (folder, files)))
         {
             Ok((folder, files)) => {
-                self.status = format!("{} project frames", files.len());
+                self.status = format!("{} folder frames", files.len());
+                let saved_settings = folder::FolderSettings::read(&folder);
                 self.folder = Some(folder);
                 self.files = files;
                 if self.picking_device {
@@ -294,7 +315,19 @@ impl Workspace {
                     self.open_file(ctx, path);
                 } else if matches!(self.source, FrameSource::File(_)) {
                     self.source = FrameSource::Empty;
+                    self.analog_date = None;
                     self.density.clear_sample();
+                }
+                match saved_settings {
+                    Ok(Some(settings)) => {
+                        self.focus_input = settings.manual_focus.unwrap_or(1);
+                        self.folder_settings = settings;
+                        self.status.push_str(" · Folder settings loaded");
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.status = format!("Could not load {}: {error}", folder::FILE_NAME)
+                    }
                 }
             }
             Err(error) => self.status = format!("Could not open {}: {error}", folder.display()),
@@ -311,7 +344,10 @@ impl Workspace {
     }
 
     fn choose_project(&mut self, ctx: &egui::Context) {
-        let mut dialog = rfd::FileDialog::new().set_title("Choose a scan project folder");
+        if self.operation.is_some() {
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new().set_title("Choose a scan folder");
         if let Some(folder) = &self.folder {
             dialog = dialog.set_directory(folder);
         }
@@ -451,7 +487,7 @@ impl Workspace {
                 self.reported_focus = Some(report.current);
                 self.focus_input = report.current.clamp(1, 30);
                 if requested == Some(report.current) {
-                    self.scan_focus = requested;
+                    self.folder_settings.manual_focus = requested;
                 }
                 self.status = format!(
                     "Device reports focus {} · strip index {}",
@@ -495,7 +531,6 @@ impl Workspace {
                 self.picking_device = false;
                 self.mode = Mode::PositionFocus;
                 self.reported_focus = None;
-                self.scan_focus = None;
                 self.status = format!(
                     "Connected · {} · firmware {}",
                     scanner.model, scanner.firmware
@@ -511,7 +546,7 @@ impl Workspace {
     }
 
     fn scan_focus_label(&self) -> String {
-        self.scan_focus.map_or_else(
+        self.folder_settings.manual_focus.map_or_else(
             || "Profile focus 1".into(),
             |value| format!("Manual focus {value}"),
         )
@@ -554,16 +589,19 @@ impl Workspace {
         let (Some(scanner), Some(folder)) = (self.scanner.clone(), &self.folder) else {
             return;
         };
-        let (reservation, number) =
-            match naming::CapturePath::reserve(folder, &self.capture_prefix, self.next_number) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.status = error.to_string();
-                    return;
-                }
-            };
-        self.next_number = number.saturating_add(1);
-        let focus = self.scan_focus;
+        let (reservation, number) = match naming::CapturePath::reserve(
+            folder,
+            &self.folder_settings.filename_prefix,
+            self.folder_settings.next_number,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.status = error.to_string();
+                return;
+            }
+        };
+        self.folder_settings.next_number = number.saturating_add(1);
+        let focus = self.folder_settings.manual_focus;
         let message = format!("Scanning at 1250 ppi · {}…", self.scan_focus_label());
         self.start_operation(ctx, &message, move || {
             let report = scanner.scan(&reservation.0, focus)?;
@@ -578,7 +616,7 @@ impl Workspace {
         let Some(scanner) = self.scanner.clone() else {
             return;
         };
-        let focus = self.scan_focus;
+        let focus = self.folder_settings.manual_focus;
         self.start_operation(ctx, "Acquiring a reduced preview…", move || {
             scanner.preview(focus).map(Operation::Preview)
         });
@@ -623,12 +661,13 @@ impl Workspace {
                     ui.label(RichText::new("Steps").size(10.5).color(ribbon::MUTED));
                     ui.add_sized(
                         vec2(62.0, 25.0),
-                        egui::DragValue::new(&mut self.nudge_steps).range(1..=MAX_NUDGE_STEPS),
+                        egui::DragValue::new(&mut self.folder_settings.fine_position_steps)
+                            .range(1..=MAX_NUDGE_STEPS),
                     )
                     .on_hover_text("Motor steps per request");
                     ui.small(format!(
                         "{:.3} mm",
-                        f64::from(self.nudge_steps) * NOMINAL_STEP_MM
+                        f64::from(self.folder_settings.fine_position_steps) * NOMINAL_STEP_MM
                     ))
                     .on_hover_text("Nominal travel. Check clearance at the loaded strip’s ends.");
                 });
@@ -640,7 +679,7 @@ impl Workspace {
                 if ribbon::action(ui, icon, label, fine, false).clicked()
                     && let Some(scanner) = self.scanner.clone()
                 {
-                    let steps = self.nudge_steps;
+                    let steps = self.folder_settings.fine_position_steps;
                     self.start_operation(ui.ctx(), "Fine-positioning the film…", move || {
                         scanner.nudge(direction, steps).map(Operation::Nudged)
                     });
@@ -686,13 +725,13 @@ impl Workspace {
                 ui,
                 Icon::Focus,
                 "Profile focus",
-                idle && self.scan_focus.is_some(),
-                self.scan_focus.is_none(),
+                idle && self.folder_settings.manual_focus.is_some(),
+                self.folder_settings.manual_focus.is_none(),
             )
             .on_hover_text("Use profile focus 1 when scanning")
             .clicked()
             {
-                self.scan_focus = None;
+                self.folder_settings.manual_focus = None;
                 self.status = "Next scan will use profile focus 1".into();
             }
         });
@@ -784,7 +823,8 @@ impl SilverCraft {
                             visuals.weak_bg_fill = fill;
                             visuals.bg_stroke = Stroke::NONE;
                         }
-                        ui.button(RichText::new("File").color(ribbon::CHROME_TEXT))
+                        let label = if self.packages.has_app_update() { "File •" } else { "File" };
+                        ui.button(RichText::new(label).color(ribbon::CHROME_TEXT))
                     }).inner;
                     egui::Popup::menu(&file).show(|ui| {
                         ui.visuals_mut().override_text_color = Some(ribbon::INK);
@@ -792,9 +832,18 @@ impl SilverCraft {
                             ui.close();
                             self.new_tab(ui.ctx());
                         }
-                        if ui.button("Open project folder…").clicked() {
+                        if ui.button("Open Folder…").clicked() {
                             ui.close();
                             self.tabs[self.active].choose_project(ui.ctx());
+                        }
+                        if ui.button("Scanner drivers…").clicked() {
+                            ui.close();
+                            self.packages.open_drivers(ui.ctx());
+                        }
+                        let update_label = if self.packages.has_app_update() { "Update available…" } else { "Check for updates…" };
+                        if ui.button(update_label).clicked() {
+                            ui.close();
+                            self.packages.open_updates(ui.ctx());
                         }
                         if ui.button("Open TIFFs…").clicked() {
                             ui.close();
@@ -1124,7 +1173,7 @@ impl Workspace {
     }
 
     fn project_panel(&mut self, ui: &mut Ui) {
-        section(ui, "Project folder");
+        section(ui, "Scan folder");
         if let Some(folder) = &self.folder {
             ui.label(folder.display().to_string());
         } else {
@@ -1142,12 +1191,15 @@ impl Workspace {
         ui.separator();
         ui.strong("File names");
         ui.label("Prefix");
-        ui.text_edit_singleline(&mut self.capture_prefix);
+        ui.text_edit_singleline(&mut self.folder_settings.filename_prefix);
         ui.horizontal(|ui| {
             ui.label("Next number");
-            ui.add(egui::DragValue::new(&mut self.next_number).range(0..=u32::MAX));
+            ui.add(egui::DragValue::new(&mut self.folder_settings.next_number).range(0..=u32::MAX));
         });
-        match naming::filename(&self.capture_prefix, self.next_number) {
+        match naming::filename(
+            &self.folder_settings.filename_prefix,
+            self.folder_settings.next_number,
+        ) {
             Ok(name) => {
                 ui.small(name);
             }
@@ -1155,13 +1207,33 @@ impl Workspace {
                 ui.colored_label(ui.visuals().error_fg_color, error.to_string());
             }
         }
+        self.save_folder_button(ui);
+    }
+
+    fn save_folder_button(&mut self, ui: &mut Ui) {
+        if let Some(folder) = &self.folder
+            && ui
+                .add_enabled(
+                    self.operation.is_none(),
+                    egui::Button::new("Save folder settings"),
+                )
+                .on_hover_text(
+                    "Save the filename, sequence, and scanner controls to SilverCraft.toml",
+                )
+                .clicked()
+        {
+            self.status = match self.folder_settings.save(folder) {
+                Ok(()) => format!("Saved {}", folder::FILE_NAME),
+                Err(error) => format!("Could not save {}: {error}", folder::FILE_NAME),
+            };
+        }
     }
 
     fn open_frame_editor(&mut self) {
         self.frame_editor = Some(frame_editor::Dialog::new(
             self.selected_path().map(Path::to_owned),
             self.files.clone(),
-            self.capture_prefix.clone(),
+            self.folder_settings.filename_prefix.clone(),
         ));
     }
 
@@ -1207,12 +1279,12 @@ impl Workspace {
         });
     }
 
-    fn position_panel(&self, ui: &mut Ui) {
+    fn position_panel(&mut self, ui: &mut Ui) {
         section(ui, "Film gate");
         if self.scanner.is_some() {
             ui.label(format!(
                 "{:.3} mm nominal travel",
-                f64::from(self.nudge_steps) * NOMINAL_STEP_MM
+                f64::from(self.folder_settings.fine_position_steps) * NOMINAL_STEP_MM
             ));
             ui.separator();
             ui.small("Next scan");
@@ -1223,6 +1295,7 @@ impl Workspace {
         } else {
             ui.weak("Choose a scanner in a new tab to use film and focus controls.");
         }
+        self.save_folder_button(ui);
     }
 
     fn export_panel(&self, ui: &mut Ui) {
@@ -1473,119 +1546,6 @@ impl SilverCraft {
             }
         }
     }
-
-    fn start_page(&mut self, ui: &mut Ui) {
-        let occupied = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != self.active)
-            .filter_map(|(_, tab)| {
-                tab.scanner
-                    .as_ref()
-                    .map(|s| s.location.clone())
-                    .or_else(|| tab.connecting.clone())
-            })
-            .collect::<Vec<_>>();
-        let tab = &mut self.tabs[self.active];
-        let full = ui.available_rect_before_wrap();
-        let width = (full.width() * 0.23).clamp(112.0, 204.0);
-        let rail = Rect::from_min_size(full.min, vec2(width, full.height()));
-        ui.painter()
-            .rect_filled(rail, 0.0, Color32::from_rgb(248, 249, 250));
-        ui.painter().line_segment(
-            [rail.right_top(), rail.right_bottom()],
-            Stroke::new(1.0, ribbon::LINE),
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(rail.shrink2(vec2(16.0, 24.0))),
-            |ui| {
-                ui.image((self.icon.id(), vec2(43.0, 43.0)));
-                ui.add_space(8.0);
-                ui.label(RichText::new("SilverCraft").size(21.0).strong());
-                ui.add_space(18.0);
-                if ui.button("Open project…").clicked() {
-                    tab.choose_project(ui.ctx());
-                }
-                if ui.button("Open TIFFs…").clicked() {
-                    tab.open_dialog(ui.ctx());
-                }
-                if ui.button("Settings").clicked() {
-                    self.settings.open();
-                }
-            },
-        );
-        let margin = if full.width() >= 700.0 { 32.0 } else { 14.0 };
-        let body = Rect::from_min_max(
-            pos2(rail.right() + margin, full.top() + 26.0),
-            full.max - vec2(margin, 20.0),
-        );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("scanner-picker")
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Choose a scanner").strong().size(29.0));
-                    ui.add_space(10.0);
-                    if ui
-                        .add_enabled(
-                            tab.operation.is_none(),
-                            egui::Button::new("Refresh USB").fill(ribbon::TINT),
-                        )
-                        .clicked()
-                    {
-                        tab.refresh_scanners(ui.ctx());
-                    }
-                    ui.add_space(15.0);
-                    if tab.candidates.is_empty() {
-                        ui.weak(if tab.inventory_loaded {
-                            "No supported USB scanner was found."
-                        } else {
-                            "Refresh USB to list connected scanners."
-                        });
-                    }
-                    let candidate = tab.candidates.iter().find_map(|device| {
-                        let in_use = occupied.contains(&device.location);
-                        let status = if in_use {
-                            "Open in another tab"
-                        } else if !device.capture_requires_identification {
-                            "Discovery only"
-                        } else {
-                            "Connect"
-                        };
-                        let selected = ribbon::floating_frame()
-                            .inner_margin(12)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.strong(device.family);
-                                    ui.monospace(&device.location);
-                                });
-                                if let Some(name) = &device.product_name {
-                                    ui.small(name);
-                                }
-                                ui.add_enabled(
-                                    tab.operation.is_none()
-                                        && !in_use
-                                        && device.capture_requires_identification,
-                                    egui::Button::new(status),
-                                )
-                                .clicked()
-                            })
-                            .inner;
-                        ui.add_space(8.0);
-                        selected.then(|| device.clone())
-                    });
-                    if let Some(candidate) = candidate {
-                        tab.connecting = Some(candidate.location.clone());
-                        tab.start_operation(
-                            ui.ctx(),
-                            "Identifying the selected scanner…",
-                            move || ScannerSelection::connect(&candidate).map(Operation::Connected),
-                        );
-                    }
-                });
-        });
-    }
 }
 
 impl Workspace {
@@ -1662,6 +1622,7 @@ impl Workspace {
 
 impl eframe::App for SilverCraft {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.packages.poll(ui.ctx());
         for tab in &mut self.tabs {
             tab.poll_operation(ui.ctx());
         }
@@ -1670,7 +1631,10 @@ impl eframe::App for SilverCraft {
                 self.link_error = Some(format!("{label}: {error}"));
             }
         }
-        if self.tabs[self.active].frame_editor.is_none() && !self.settings.is_open() {
+        if self.tabs[self.active].frame_editor.is_none()
+            && !self.settings.is_open()
+            && !self.packages.is_open()
+        {
             self.shortcuts(ui.ctx());
         }
         self.appbar(ui);
@@ -1699,6 +1663,10 @@ impl eframe::App for SilverCraft {
             }
         }
         self.tabs[self.active].show_frame_editor(ui.ctx());
+        self.packages.show(
+            ui.ctx(),
+            self.tabs.iter().all(|tab| tab.operation.is_none()),
+        );
     }
 }
 

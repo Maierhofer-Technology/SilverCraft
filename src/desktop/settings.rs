@@ -14,6 +14,7 @@ pub(super) struct Preferences {
     pub show_inspector: bool,
     pub positive_preview: bool,
     pub actual_pixels: bool,
+    pub check_app_updates: bool,
 }
 
 impl Default for Preferences {
@@ -23,6 +24,7 @@ impl Default for Preferences {
             show_inspector: true,
             positive_preview: true,
             actual_pixels: false,
+            check_app_updates: true,
         }
     }
 }
@@ -62,7 +64,7 @@ impl Preferences {
     }
 }
 
-fn preferences_path() -> io::Result<PathBuf> {
+pub(super) fn preferences_path() -> io::Result<PathBuf> {
     let absolute = |name| {
         env::var_os(name)
             .map(PathBuf::from)
@@ -138,6 +140,10 @@ impl Settings {
                 );
                 ui.add_space(8.0);
                 ui.checkbox(&mut self.draft.show_inspector, "Show Inspector");
+                ui.checkbox(
+                    &mut self.draft.check_app_updates,
+                    "Check for app updates at startup",
+                );
             }
             Page::Preview => {
                 ui.strong("Frame preview");
@@ -241,6 +247,7 @@ mod tests {
             positive_preview: false,
             actual_pixels: true,
             show_inspector: false,
+            check_app_updates: false,
         };
         prefs.write(&path).unwrap();
         assert_eq!(Preferences::read(&path).unwrap(), prefs);

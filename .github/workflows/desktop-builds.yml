@@ -50,7 +50,8 @@ jobs:
     needs: native
     if: >-
       inputs.publish_release && github.repository == 'Maierhofer-Technology/SilverCraft' &&
-      github.ref_type == 'tag' && startsWith(github.ref_name, 'v') &&
+      github.ref_type == 'tag' &&
+      (startsWith(github.ref_name, 'v') || startsWith(github.ref_name, 'reflecta-rps10m-v')) &&
       needs.native.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -67,18 +68,27 @@ jobs:
       - name: Validate version tag
         shell: bash
         run: |
-          version=$(python3 - <<'PY'
+          manifest="Cargo.toml"
+          prefix=v
+          if [[ "$GITHUB_REF_NAME" == reflecta-rps10m-v* ]]; then
+            manifest="drivers/reflecta-rps10m/Cargo.toml"
+            prefix=reflecta-rps10m-v
+          fi
+          version=$(python3 - "$manifest" <<'PY'
+          import sys
           import tomllib
-          with open("Cargo.toml", "rb") as manifest:
+          with open(sys.argv[1], "rb") as manifest:
               print(tomllib.load(manifest)["package"]["version"])
           PY
           )
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+          if [[ "$GITHUB_REF_NAME" != "$prefix$version" ]]; then
             echo "Tag $GITHUB_REF_NAME does not match Cargo version $version." >&2
             exit 1
           fi
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test -s "docs/releases/$GITHUB_REF_NAME.md"
+          if [[ "$prefix" == v ]]; then
+            test -s "docs/releases/$GITHUB_REF_NAME.md"
+          fi
       - name: Assemble packages from the six matrix jobs
         shell: bash
         env:
@@ -99,14 +109,27 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --dir "$downloaded" "${download_args[@]}"
 
-          export TZ=UTC
+          export TZ=UTC SOURCE_DATE_EPOCH=946684800
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends nsis
+          fi
           for target in "${targets[@]}"; do
             artifact="silvercraft-$target"
             source="$downloaded/$artifact"
+            workers=("$source"/silvercraft-reflecta-rps10m-v*-p1-"$target"*)
+            test "${#workers[@]}" = 1 && test -s "${workers[0]}"
+            cp "${workers[0]}" "$release_dir/"
+            if [[ "$GITHUB_REF_NAME" == reflecta-rps10m-v* ]]; then
+              continue
+            fi
+            version="${GITHUB_REF_NAME#v}"
             case "$target" in
               *-apple-darwin)
                 test -s "$source/$artifact.zip"
+                test -s "$source/$artifact.dmg"
                 cp "$source/$artifact.zip" "$release_dir/"
+                cp "$source/$artifact.dmg" "$release_dir/"
                 ;;
               *-pc-windows-msvc)
                 files=("$source/silvercraft.exe" "$source/LICENSE" "$source/third-party-notices.txt")
@@ -114,15 +137,24 @@ jobs:
                 # Preserve the same ZIP bytes when retrying the publishing job.
                 touch -t 200001010000 -- "${files[@]}"
                 zip -j -q -X "$release_dir/$artifact.zip" "${files[@]}"
+                makensis -V2 "-DOUTPUT=$release_dir/$artifact-setup.exe" "-DPAYLOAD=$source" \
+                  "-DARCH=${target%%-*}" "-DVERSION=$version" packaging/silvercraft.nsi
                 ;;
               *-unknown-linux-gnu)
                 test -s "$source/$artifact.tar.gz"
                 cp "$source/$artifact.tar.gz" "$release_dir/"
+                cp LICENSE packaging/third-party-notices.txt "$source/"
+                architecture=amd64
+                if [[ "$target" == aarch64-* ]]; then architecture=arm64; fi
+                bash packaging/linux-deb.sh "$source" "$release_dir/$artifact.deb" "$architecture" "$version"
                 ;;
             esac
           done
           cd "$release_dir"
-          sha256sum silvercraft-*.zip silvercraft-*.tar.gz > SHA256SUMS
+          shopt -s nullglob
+          files=(silvercraft-*.zip silvercraft-*.tar.gz silvercraft-*.dmg silvercraft-*.deb
+            silvercraft-*-setup.exe silvercraft-reflecta-rps10m-v*)
+          sha256sum "${files[@]}" > SHA256SUMS
       - name: Publish the verified draft
         shell: bash
         env:
@@ -151,12 +183,20 @@ jobs:
           matching=$(releases_for_tag)
           if [[ "$(jq length <<< "$matching")" == 0 ]]; then
             notes="$RUNNER_TEMP/silvercraft-release-notes.md"
-            cat "docs/releases/$tag.md" > "$notes"
+            title="SilverCraft $tag"
+            make_latest=true
+            if [[ "$tag" == reflecta-rps10m-v* ]]; then
+              title="reflecta RPS 10M driver ${tag#reflecta-rps10m-}"
+              printf '%s\n' 'Protocol 1 worker for the SilverCraft scanner driver manager. Verify the SHA-256 digest for your platform.' > "$notes"
+              make_latest=false
+            else
+              cat "docs/releases/$tag.md" > "$notes"
+            fi
             printf '\n%s\n' "$marker" >> "$notes"
             # The create response includes the draft ID before the releases list is updated.
             matching=$(gh api --method POST "$repo/releases" \
-              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="SilverCraft $tag" \
-              -F draft=true -F "body=@$notes" --jq '[.]')
+              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="$title" \
+              -f make_latest="$make_latest" -F draft=true -F "body=@$notes" --jq '[.]')
           fi
           if ! jq -e --arg marker "$marker" --arg tag "$tag" --arg sha "$GITHUB_SHA" '
             length == 1 and (.[0] | .draft == true and .author.login == "github-actions[bot]" and
@@ -171,7 +211,9 @@ jobs:
           assets_path="$release_path/assets?per_page=100"
           upload_url="https://uploads.github.com/$release_path/assets"
           cd "$RUNNER_TEMP/silvercraft-release"
-          files=(silvercraft-*.zip silvercraft-*.tar.gz SHA256SUMS)
+          shopt -s nullglob
+          files=(silvercraft-*.zip silvercraft-*.tar.gz silvercraft-*.dmg silvercraft-*.deb
+            silvercraft-*-setup.exe silvercraft-reflecta-rps10m-v* SHA256SUMS)
           expected=$(
             for file in "${files[@]}"; do
               digest=$(sha256sum -- "$file")
@@ -216,4 +258,6 @@ jobs:
             exit 1
           fi
           verify_ref
-          gh api --method PATCH "$release_path" --field draft=false --silent
+          make_latest=true
+          if [[ "$tag" == reflecta-rps10m-v* ]]; then make_latest=false; fi
+          gh api --method PATCH "$release_path" -F draft=false -f make_latest="$make_latest" --silent
