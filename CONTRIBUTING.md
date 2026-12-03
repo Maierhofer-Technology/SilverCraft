@@ -15,7 +15,7 @@ Clone the repository and create a topic branch from `main`. The app checkout inc
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo test --locked --workspace --all-targets
 cargo run --locked -- export-replay sample.tif
 ```
 

@@ -18,7 +18,7 @@ cargo run --locked -- export-replay sample.tif
 
 For a separately acquired, tightly packed 16-bit RGB plane, the bench CLI also accepts `silvercraft export-rgb16le <width> <height> <input.raw> <new.tif>`. The resulting TIFF records its external origin. See the [frame contract](docs/architecture.md).
 
-The replay TIFF contains an uncorrected synthetic frame. The desktop preview can display an inversion without altering the exported samples. A LightCraft 0.13.0 smoke test imported the TIFF, changed exposure, and exported a 384 × 256 image. Tests with actual film and another negative converter are tracked in M1.
+The replay TIFF contains an uncorrected synthetic frame. The desktop preview can display an inversion without altering the exported samples. A LightCraft 0.13.0 smoke test imported the TIFF, changed exposure, and exported a 384 × 256 image. On a physical Kodak Gold 200 strip, SilverCraft also preserved every one of the 25,772,589 channel values from a SilverFast reference scan. LightCraft opened and developed the result. [Physical bench record](docs/bench/2026-12-03.md)
 
 ## Native MCP
 
