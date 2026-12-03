@@ -1,0 +1,12 @@
+[package]
+name = "scanner-interface"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "USB discovery and lossless RGB16 frame exchange for film scanner backends"
+
+[dependencies]
+nusb = "0.2"
+
+[workspace]
