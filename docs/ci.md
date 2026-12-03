@@ -22,7 +22,7 @@ Push the reviewed commit and its matching version tag. Dispatch **Desktop builds
 
 The matrix creates macOS DMGs with an Applications link, per-user NSIS Windows installers, native-architecture Debian packages, and portable archives. The app update dialog follows the stable SilverCraft release channel and verifies the installer digest before offering it. [SolidCraft release workflow reference](https://github.com/tangency-labs/solidcraft/blob/main/docs/releasing.md)
 
-Publish reflecta worker updates from a matching `vX.Y.Z` tag in the standalone driver repository. Its **Native scanner workers** workflow builds the workers for the driver manager. SilverCraft v0.1.1 continues to use its original release feed. [reflecta RPS 10M releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases)
+In the standalone reflecta driver repository, push a `vX.Y.Z` tag that matches the driver's Cargo version. Dispatch **Native scanner workers** on that tag with `publish_release=true`. The workflow builds all six workers and verifies their checksums before publishing. SilverCraft v0.1.1 continues to use its original release feed. [reflecta RPS 10M releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases)
 
 ## Review and merge
 
