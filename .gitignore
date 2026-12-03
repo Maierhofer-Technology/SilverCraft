@@ -1,0 +1,6 @@
+target/
+dist/
+.DS_Store
+*.cany/
+local-observations/
+local-captures/

@@ -1,0 +1,15 @@
+# Working on SilverCraft
+
+SilverCraft preserves film scanner samples for later development. Start with the first open milestone in ROADMAP.md and the matching GitHub issue. Keep one user-visible outcome per pull request. The maintainer can discuss work in German. Write repository content, tools, filenames, interface text, GitHub issues, commits, and release material in US English.
+
+## Acquisition and provenance
+
+- Keep protocol behavior in the device crate, the frame contract in scanner-interface, and file handling in the app core. Route desktop, CLI, and MCP commands through the same core operations.
+- Treat a USB ID as a candidate. Record the observed descriptor, firmware revision when known, transport, sample encoding, channel order, and evidence source before promoting a model or scan mode to supported.
+- Label generated frames as synthetic everywhere, including saved files. Preserve all original channel samples, orientation, and acquisition settings before making a display transform. A reference scan, a replay, and a scan acquired by our Rust driver are three different results.
+- Use public specifications and independently recorded behavior. Keep the observer's private traces, vendor binaries, personal photographs, serial numbers, profiles, and bundled firmware outside Git. Give implementers a factual protocol description and independently created fixtures. Record source, date, and uncertainties. See docs/research.md.
+- Use expendable, authorized test media for transport experiments. Check error, disconnect, cancel, and retry behavior before advertising a capture mode. USB discovery and CI tests must work without film motion.
+- Use native Rust for scanner communication. Keep the existing operating system USB interface underneath it. Preserve an explicit capability error when a device, format, or operation is unverified.
+- Run the commands in CONTRIBUTING.md, exercise the changed entry point, and record exactly what was tested. Use a new path for capture output. Verify the decoded samples against the acquired buffer. Keep terminal diagnostics off MCP stdout.
+- Update the canonical driver repository first and synchronize its subtree under drivers/. Keep the shared interface and backend working together in a fresh checkout. See docs/architecture.md.
+- Use GitHub issues and milestones as the task queue. An agent may implement and test a change. The maintainer decides hardware-support claims, merges, and releases. Keep all four repositories and build artifacts private during prototype work. A successful CI run does not trigger a publication or crates.io upload.
