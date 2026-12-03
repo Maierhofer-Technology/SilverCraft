@@ -238,10 +238,20 @@ mod tests {
         let mut stuck = vec![3; MAX_STATUS_READS + 1];
         stuck[0] = 1;
         let mut fake = Fake::new(&stuck, &[0x06, 0x00, 0x02, 0x01, 0xb4]);
+        let started = Instant::now();
         let error = probe(&mut fake).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("[06, 00, 02, 01, b4]"));
-        assert!(fake.statuses.is_empty());
+        let bulk = fake.events.iter().position(|e| e == &Event::Bulk).unwrap();
+        let polls = &fake.events[bulk + 1..];
+        assert!(polls.iter().all(|e| e == &Event::Status));
+        assert_eq!(polls.len() + fake.statuses.len(), MAX_STATUS_READS);
+        // A busy runner can exhaust the deadline before the poll budget. The
+        // loop stops when less than one millisecond remains for the USB read.
+        assert!(
+            polls.len() == MAX_STATUS_READS
+                || started.elapsed() + Duration::from_millis(1) >= COMPLETION_DEADLINE
+        );
         let mut fake = Fake::new(&[3; 16], &[]);
         assert_eq!(
             wait_for_completion(&mut fake, Duration::from_millis(5))
