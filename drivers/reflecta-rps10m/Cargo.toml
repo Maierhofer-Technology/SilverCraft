@@ -9,5 +9,7 @@ description = "Native USB discovery and acquisition for the reflecta RPS 10M sca
 [dependencies]
 nusb = "0.2"
 scanner-interface = { version = "0.1.0", path = "../scanner-interface" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [workspace]
