@@ -2,6 +2,12 @@
 
 This Rust backend detects USB family candidates for the reflecta RPS 10M and Pacific Image PrimeFilm XAs. It supports discovery and standard USB descriptor inspection. Standalone examples query the INQUIRY header and vendor prefix on the measured revision. The library provides a fixed current-frame RGB16 acquisition and separate directional film transport for the measured `PIE` / `MF Scanner` firmware `1.70` and family code `0x0048`.
 
+## Install with SilverCraft
+
+In SilverCraft 0.1.2 or later, open **Scanner drivers…** and select **reflecta RPS 10M** to install or update the worker. [Driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) contain workers for Intel and ARM on macOS, Windows, and Linux, plus a `SHA256SUMS` file. The driver version is independent of the app version.
+
+## Build from source
+
 Place the shared crate in a sibling directory named `scanner-interface`. From this checkout run:
 
 ```sh
@@ -12,6 +18,8 @@ cargo run --locked --example descriptors
 ```
 
 Discovery only reads the system inventory. The descriptor example opens matching devices to obtain their standard USB configuration descriptors. It neither claims an interface nor issues a vendor command. Access to an open device depends on the platform and its driver binding. [nusb platform notes](https://docs.rs/nusb/)
+
+The **Native scanner workers** workflow uses the shared interface from the pinned SilverCraft snapshot. To publish, create a `v<version>` tag matching the driver version in `Cargo.toml`, select that tag in the workflow dispatch, and enable `publish_release`. The workflow tests all six targets and verifies the uploaded asset digests before publishing the draft. If uploading fails, rerun the failed job of the same workflow run so it can resume its draft.
 
 ## Device evidence
 
