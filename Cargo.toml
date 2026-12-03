@@ -1,0 +1,12 @@
+[package]
+name = "epson-v850"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Discovery for the Epson Perfection V800/V850 film scanner family"
+
+[dependencies]
+scanner-interface = { version = "0.1.0", path = "../scanner-interface" }
+
+[workspace]
