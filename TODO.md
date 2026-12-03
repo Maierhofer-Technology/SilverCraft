@@ -4,7 +4,7 @@ Start from the private v0.1.0 tag and the [roadmap](ROADMAP.md).
 
 ## First priority: automatic reflecta strip scanning
 
-Start with a user-loaded strip and one **Scan strip** action. Detect the leader and the first exposed frame, refine the frame border with measured fine motion, and show the proposed gate. Scan exposures in order, keep the selected focus, verify each RGB16 TIFF before the next advance, and stop at the physical end. Keep the last confirmed index, registration and filename so an interruption can be reconciled without overwriting a frame. Use a removable test strip to verify long leaders, blank exposures, partial end frames, a lost index and cancellation. The first release offers individual controls for these operations.
+Start with a user-loaded strip and one **Scan strip** action. Detect the leader and the first exposed frame, refine the frame border with measured fine motion, and show the proposed gate. Scan exposures in order, keep the selected focus, verify each RGB16 TIFF before the next advance, and stop at the physical end. Keep the last confirmed index, registration and filename so an interruption can be reconciled without overwriting a frame. Use a removable test strip to verify long leaders, blank exposures, partial end frames, a lost index and cancellation. The first release offers individual controls for these operations. [Implementation and acceptance criteria](https://github.com/Maierhofer-Technology/SilverCraft/issues/10)
 
 ## Following work
 

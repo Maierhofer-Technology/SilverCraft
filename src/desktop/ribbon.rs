@@ -71,8 +71,6 @@ pub(super) enum Icon {
     Open,
     Save,
     Scan,
-    Connect,
-    Disconnect,
     Refresh,
     Previous,
     Next,
@@ -385,26 +383,6 @@ pub(super) fn paint_icon(
                 for y in [-3.5, 1.0, 5.5] {
                     painter.circle_filled(p(x, y), 1.0 * s, accent);
                 }
-            }
-        }
-        Icon::Connect | Icon::Disconnect => {
-            path(
-                &[
-                    (-6., 0.),
-                    (-6., -5.),
-                    (6., -5.),
-                    (6., 0.),
-                    (3., 4.),
-                    (-3., 4.),
-                    (-6., 0.),
-                ],
-                stroke,
-            );
-            path(&[(-3., -5.), (-3., -9.)], stroke);
-            path(&[(3., -5.), (3., -9.)], stroke);
-            path(&[(0., 4.), (0., 10.)], glow);
-            if matches!(icon, Icon::Disconnect) {
-                path(&[(-10., 9.), (10., -9.)], glow);
             }
         }
         Icon::Refresh => {

@@ -581,11 +581,29 @@ impl Workspace {
                     ui.visuals_mut().override_text_color = Some(ribbon::CHROME_TEXT);
                     ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 59, 69);
                     if ui.available_width() >= 350.0 {
-                        ui.label(RichText::new("SilverCraft").strong().size(16.0));
+                        ui.label(
+                            RichText::new("SilverCraft").strong().size(16.0).color(ribbon::CHROME_TEXT),
+                        );
                         ui.add_space(8.0);
                         ui.separator();
                     }
-                    ui.menu_button("File", |ui| {
+                    let file = ui.scope(|ui| {
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        let hover = Color32::from_rgb(54, 59, 69);
+                        let pressed = Color32::from_rgb(65, 71, 82);
+                        for (visuals, fill) in [
+                            (&mut widgets.inactive, ribbon::CHROME),
+                            (&mut widgets.hovered, hover),
+                            (&mut widgets.active, pressed),
+                            (&mut widgets.open, pressed),
+                        ] {
+                            visuals.bg_fill = fill;
+                            visuals.weak_bg_fill = fill;
+                            visuals.bg_stroke = Stroke::NONE;
+                        }
+                        ui.button(RichText::new("File").color(ribbon::CHROME_TEXT))
+                    }).inner;
+                    egui::Popup::menu(&file).show(|ui| {
                         ui.visuals_mut().override_text_color = Some(ribbon::INK);
                         if ui.button("Open TIFFs…").clicked() {
                             ui.close();
@@ -748,7 +766,11 @@ impl Workspace {
         let response = egui::Area::new(egui::Id::new("floating-ribbon"))
             .fixed_pos(scene.min)
             .order(egui::Order::Foreground)
+            .fade_in(false)
             .show(ctx, |ui| {
+                if ui.is_sizing_pass() {
+                    ctx.request_discard("Measure the floating ribbon before painting");
+                }
                 ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                 ui.horizontal_top(|ui| {
                     picked = ribbon::switcher(ui, self.mode, height);
@@ -1187,7 +1209,11 @@ impl Workspace {
         egui::Area::new(egui::Id::new("preview-dock"))
             .fixed_pos(pos2(preview.center().x - 55.0, preview.bottom() - 52.0))
             .order(egui::Order::Foreground)
+            .fade_in(false)
             .show(ctx, |ui| {
+                if ui.is_sizing_pass() {
+                    ctx.request_discard("Measure the preview dock before painting");
+                }
                 ribbon::floating_frame().show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.horizontal(|ui| {
