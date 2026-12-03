@@ -8,6 +8,10 @@ on:
         required: true
         default: hosted
         options: [hosted, prefer-lab]
+      publish_release:
+        description: Publish a private release for this version tag after all six builds pass.
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -40,3 +44,175 @@ jobs:
       - uses: ./.github/actions/build-desktop
         with:
           target: ${{ matrix.target }}
+
+  release:
+    name: Publish private desktop release
+    needs: native
+    if: >-
+      inputs.publish_release && github.event.repository.private &&
+      github.ref_type == 'tag' && startsWith(github.ref_name, 'v') &&
+      needs.native.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: desktop-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate version tag
+        shell: bash
+        run: |
+          version=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as manifest:
+              print(tomllib.load(manifest)["package"]["version"])
+          PY
+          )
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo version $version." >&2
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -s "docs/releases/$GITHUB_REF_NAME.md"
+      - name: Assemble packages from the six matrix jobs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          targets=(
+            x86_64-apple-darwin aarch64-apple-darwin
+            x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+            x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          )
+          download_args=()
+          for target in "${targets[@]}"; do
+            download_args+=(--name "silvercraft-$target")
+          done
+          downloaded="$RUNNER_TEMP/silvercraft-artifacts"
+          release_dir="$RUNNER_TEMP/silvercraft-release"
+          mkdir -p "$release_dir"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --dir "$downloaded" "${download_args[@]}"
+
+          export TZ=UTC
+          for target in "${targets[@]}"; do
+            artifact="silvercraft-$target"
+            source="$downloaded/$artifact"
+            case "$target" in
+              *-apple-darwin)
+                test -s "$source/$artifact.zip"
+                cp "$source/$artifact.zip" "$release_dir/"
+                ;;
+              *-pc-windows-msvc)
+                files=("$source/silvercraft.exe" "$source/LICENSE" "$source/third-party-notices.txt")
+                for file in "${files[@]}"; do test -s "$file"; done
+                # Preserve the same ZIP bytes when retrying the publishing job.
+                touch -t 200001010000 -- "${files[@]}"
+                zip -j -q -X "$release_dir/$artifact.zip" "${files[@]}"
+                ;;
+              *-unknown-linux-gnu)
+                test -s "$source/$artifact.tar.gz"
+                cp "$source/$artifact.tar.gz" "$release_dir/"
+                ;;
+            esac
+          done
+          cd "$release_dir"
+          sha256sum silvercraft-*.zip silvercraft-*.tar.gz > SHA256SUMS
+      - name: Publish the verified draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          repo="repos/$GITHUB_REPOSITORY"
+          # A failed job can resume its own draft in a rerun of the same workflow run.
+          marker="<!-- silvercraft-desktop-builds:$GITHUB_RUN_ID:$GITHUB_SHA -->"
+          verify_ref() {
+            local object sha
+            test "$(gh api "$repo" --jq .visibility)" = private
+            object=$(gh api "$repo/git/ref/tags/$tag" --jq .object)
+            while [[ "$(jq -r .type <<< "$object")" == tag ]]; do
+              sha=$(jq -er .sha <<< "$object")
+              object=$(gh api "$repo/git/tags/$sha" --jq .object)
+            done
+            jq -e --arg sha "$GITHUB_SHA" '.type == "commit" and .sha == $sha' \
+              <<< "$object" >/dev/null
+          }
+          releases_for_tag() {
+            gh api --paginate --slurp "$repo/releases?per_page=100" |
+              jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)]'
+          }
+          verify_ref
+          matching=$(releases_for_tag)
+          if [[ "$(jq length <<< "$matching")" == 0 ]]; then
+            notes="$RUNNER_TEMP/silvercraft-release-notes.md"
+            cat "docs/releases/$tag.md" > "$notes"
+            printf '\n%s\n' "$marker" >> "$notes"
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --target "$GITHUB_SHA" --title "SilverCraft $tag" --notes-file "$notes"
+            matching=$(releases_for_tag)
+          fi
+          if ! jq -e --arg marker "$marker" '
+            length == 1 and (.[0] | .draft and .author.login == "github-actions[bot]" and
+            (.body | contains($marker)))
+          ' <<< "$matching" >/dev/null; then
+            echo "The existing release for $tag is outside this workflow run's draft." >&2
+            exit 1
+          fi
+
+          release_id=$(jq -er '.[0].id' <<< "$matching")
+          release_path="$repo/releases/$release_id"
+          assets_path="$release_path/assets?per_page=100"
+          upload_url="https://uploads.github.com/$release_path/assets"
+          cd "$RUNNER_TEMP/silvercraft-release"
+          files=(silvercraft-*.zip silvercraft-*.tar.gz SHA256SUMS)
+          expected=$(
+            for file in "${files[@]}"; do
+              digest=$(sha256sum -- "$file")
+              jq -nc --arg name "$file" --arg digest "sha256:${digest%% *}" \
+                '{name: $name, digest: $digest, state: "uploaded"}'
+            done | jq -sc 'sort_by(.name)'
+          )
+          assets=$(gh api "$assets_path")
+          if ! jq -e --argjson expected "$expected" '
+            all(.[]; .name as $name | any($expected[]; .name == $name))
+          ' <<< "$assets" >/dev/null; then
+            echo "The draft contains an unexpected asset." >&2
+            exit 1
+          fi
+          for file in "${files[@]}"; do
+            existing=$(jq -c --arg name "$file" '.[] | select(.name == $name)' <<< "$assets")
+            wanted=$(jq -c --arg name "$file" '.[] | select(.name == $name)' <<< "$expected")
+            if [[ -n "$existing" ]]; then
+              if jq -e --argjson wanted "$wanted" '{name, digest, state} == $wanted' \
+                <<< "$existing" >/dev/null; then
+                continue
+              fi
+              # GitHub can leave an empty starter asset after a failed upload.
+              if ! jq -e '.state == "starter" and .size == 0' <<< "$existing" >/dev/null; then
+                echo "The draft already contains different bytes for $file." >&2
+                exit 1
+              fi
+              asset_id=$(jq -er '.id' <<< "$existing")
+              gh api --method DELETE "$repo/releases/assets/$asset_id" --silent
+            fi
+            if ! curl --fail-with-body --silent --show-error \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Content-Type: application/octet-stream" \
+              --data-binary "@$file" "$upload_url?name=$file" >/dev/null; then
+              echo "Draft retained. Re-run failed jobs for workflow run $GITHUB_RUN_ID." >&2
+              exit 1
+            fi
+          done
+          actual=$(gh api "$assets_path" | jq -c 'map({name, digest, state}) | sort_by(.name)')
+          if [[ "$actual" != "$expected" ]]; then
+            echo "The draft asset list or SHA-256 digests did not verify." >&2
+            exit 1
+          fi
+          verify_ref
+          gh api --method PATCH "$release_path" --field draft=false --silent

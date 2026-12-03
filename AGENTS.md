@@ -13,3 +13,7 @@ SilverCraft preserves film scanner samples for later development. Start with the
 - Run the commands in CONTRIBUTING.md, exercise the changed entry point, and record exactly what was tested. Use a new path for capture output. Verify the decoded samples against the acquired buffer. Keep terminal diagnostics off MCP stdout.
 - Update the canonical driver repository first and synchronize its subtree under drivers/. Keep the shared interface and backend working together in a fresh checkout. See docs/architecture.md.
 - Use GitHub issues and milestones as the task queue. An agent may implement and test a change. The maintainer decides hardware-support claims, merges, and releases. Keep all four repositories and build artifacts private during prototype work. A successful CI run does not trigger a publication or crates.io upload.
+
+## Local disk usage
+
+Check free disk space before building or downloading release artifacts on the maintainer's Mac. Reuse an existing target directory and the hosted release builds. Download only the artifact needed for installation or verification. After the last verification, delete the task's local Cargo build products, temporary build and test directories, unpacked staging copies, and redundant release downloads. Verify the recovered space. Preserve installed applications, source checkouts, private film captures, and build caches shared with other projects.

@@ -1,8 +1,18 @@
-use std::{ffi::OsStr, io, path::Path};
+use std::{
+    ffi::OsStr,
+    io,
+    path::{Path, PathBuf},
+};
 mod desktop;
 
 const USAGE: &str = "SilverCraft
   silvercraft                              Open the scan workspace
+  silvercraft view <frame.tif>…             Open RGB16 TIFFs in the scan workspace
+  silvercraft scan-rps10m <new.tif> [--focus 1..30]  Scan the current film gate at 1250 ppi
+  silvercraft move-rps10m <next|previous>  Request one relative film-frame step
+  silvercraft focus-rps10m [1..30]         Read or set manual focus
+  silvercraft nudge-rps10m <next|previous> [steps]   Adjust film registration
+  silvercraft film-status-rps10m           Read the scanner state without moving film
   silvercraft list-devices                 List USB scanner family candidates as JSON
   silvercraft export-replay <new.tif>      Save and verify a synthetic 16-bit RGB frame
   silvercraft export-rgb16le <width> <height> <input.raw> <new.tif>
@@ -22,10 +32,84 @@ fn dimension(value: &OsStr) -> io::Result<u32> {
         })
 }
 
+fn direction(value: &OsStr) -> io::Result<silvercraft::FilmDirection> {
+    match value.to_str() {
+        Some("next") => Ok(silvercraft::FilmDirection::Next),
+        Some("previous") => Ok(silvercraft::FilmDirection::Previous),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose next or previous.",
+        )),
+    }
+}
+
+fn number(value: &OsStr, maximum: u8) -> io::Result<u8> {
+    value
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .filter(|n| (1..=maximum).contains(n))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Choose an integer from 1 to {maximum}."),
+            )
+        })
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
-        [] => desktop::launch()?,
+        [] => desktop::launch(Vec::new())?,
+        [command, paths @ ..] if command == OsStr::new("view") && !paths.is_empty() => {
+            desktop::launch(paths.iter().map(PathBuf::from).collect())?
+        }
+        [command, path] if command == OsStr::new("scan-rps10m") => println!(
+            "{}",
+            serde_json::to_string_pretty(&silvercraft::scan_rps10m(Path::new(path))?)?
+        ),
+        [command, step] if command == OsStr::new("move-rps10m") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::move_rps10m(direction(step)?)?)?
+            );
+        }
+        [command, path, flag, position]
+            if command == OsStr::new("scan-rps10m") && flag == OsStr::new("--focus") =>
+        {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::scan_rps10m_with_focus(
+                    Path::new(path),
+                    Some(number(position, 30)?)
+                )?)?
+            );
+        }
+        [command, value @ ..] if command == OsStr::new("focus-rps10m") && value.len() <= 1 => {
+            let position = value.first().map(|value| number(value, 30)).transpose()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::focus_rps10m(position)?)?
+            );
+        }
+        [command, step, count @ ..]
+            if command == OsStr::new("nudge-rps10m") && count.len() <= 1 =>
+        {
+            let count = count
+                .first()
+                .map(|n| number(n, u8::MAX))
+                .transpose()?
+                .unwrap_or(1);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::nudge_rps10m_steps(
+                    direction(step)?,
+                    count
+                )?)?
+            );
+        }
+        [command] if command == OsStr::new("film-status-rps10m") => {
+            println!("{:02x?}", silvercraft::film_status_rps10m()?);
+        }
         [command] if command == OsStr::new("--help") || command == OsStr::new("-h") => {
             println!("{USAGE}")
         }

@@ -5,12 +5,13 @@ use std::{
     path::Path,
 };
 
+use reflecta_rps10m::calibration::{SENSOR_COLUMNS, ShadingCalibration};
 use scanner_interface::{RawFrame, list_usb_devices};
 use serde::Serialize;
 use tiff::{
     ColorType,
     decoder::{Decoder, DecodingResult},
-    encoder::{TiffEncoder, colortype},
+    encoder::{Rational, TiffEncoder, colortype},
     tags::Tag,
 };
 
@@ -20,9 +21,14 @@ pub const REPLAY_DESCRIPTION: &str = "SilverCraft synthetic negative fixture. So
 const EXTERNAL_DESCRIPTION: &str = "Externally supplied RGB16LE plane, interleaved, top-down. Scanner and prior processing are unknown. SilverCraft preserved the supplied sample values.";
 const MAX_PLANE_BYTES: u64 = 1 << 30;
 
-enum FrameOrigin {
+enum FrameOrigin<'a> {
     SyntheticReplay,
     ExternalRgb16Le,
+    NativeRps {
+        dpi: u32,
+        shading: Option<&'a ShadingCalibration>,
+        focus: Option<&'a reflecta_rps10m::focus::FocusVerification>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -32,6 +38,8 @@ pub struct ScannerCandidate {
     pub product_name: Option<String>,
     pub location: String,
     pub capture_available: bool,
+    /// A matching USB bridge still requires an active firmware and model check.
+    pub capture_requires_identification: bool,
 }
 
 pub fn scanner_candidates() -> io::Result<Vec<ScannerCandidate>> {
@@ -49,7 +57,8 @@ pub fn scanner_candidates() -> io::Result<Vec<ScannerCandidate>> {
             usb_id: format!("{:04x}:{:04x}", device.vendor_id, device.product_id),
             product_name: device.product_name,
             location: device.location,
-            capture_available: false,
+            capture_available: family == "Reflecta RPS family",
+            capture_requires_identification: family == "Reflecta RPS family",
         });
     }
     candidates.sort_by(|a, b| a.location.cmp(&b.location));
@@ -65,6 +74,8 @@ pub struct ExportReport {
     pub height: u32,
     pub bits_per_channel: u8,
     pub verified_rgb_samples: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<ScanFocusReport>,
 }
 
 pub fn export_replay(path: &Path) -> io::Result<ExportReport> {
@@ -141,16 +152,158 @@ pub fn export_rgb16le(
 fn write_verified_tiff(
     frame: &RawFrame,
     path: &Path,
-    origin: FrameOrigin,
+    origin: FrameOrigin<'_>,
 ) -> io::Result<ExportReport> {
-    let (source, description, provenance) = match origin {
-        FrameOrigin::SyntheticReplay => ("synthetic-replay", REPLAY_DESCRIPTION, None),
-        FrameOrigin::ExternalRgb16Le => (
-            "external-rgb16le",
-            EXTERNAL_DESCRIPTION,
-            Some(EXTERNAL_DESCRIPTION),
-        ),
+    write_staged_tiff(frame, path, origin, prepare_output(path)?)
+}
+
+static DEVICE_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn claim_operation() -> io::Result<std::sync::MutexGuard<'static, ()>> {
+    DEVICE_OPERATION
+        .try_lock()
+        .map_err(|_| io::Error::other("Another scanner operation is in progress."))
+}
+
+/// Scan the current film gate and publish a new, sample-verified archival TIFF.
+pub fn scan_rps10m(path: &Path) -> io::Result<ExportReport> {
+    scan_rps10m_with_focus(path, None)
+}
+
+pub fn scan_rps10m_with_focus(path: &Path, focus: Option<u8>) -> io::Result<ExportReport> {
+    let output = prepare_output(path)?;
+    let _operation = claim_operation()?;
+    let scanner = reflecta_rps10m::transport::Scanner::open_unique()?.identify()?;
+    let capture = reflecta_rps10m::acquisition::capture_current_frame_with_focus(scanner, focus)?;
+    write_staged_tiff(
+        &capture.frame,
+        path,
+        FrameOrigin::NativeRps {
+            dpi: capture.dpi,
+            shading: capture.shading.as_ref(),
+            focus: capture.focus.as_ref(),
+        },
+        output,
+    )
+}
+
+/// Step relative to the scanner’s current frame index.
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "lowercase")]
+pub enum FilmDirection {
+    Next,
+    Previous,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FilmMove {
+    pub direction: FilmDirection,
+    pub expected_index_reported: bool,
+    pub status_before: [u8; 8],
+    pub status_after: [u8; 8],
+}
+
+pub fn film_status_rps10m() -> io::Result<[u8; 8]> {
+    let _operation = claim_operation()?;
+    reflecta_rps10m::transport::Scanner::open_unique()?
+        .identify()?
+        .film_status()
+}
+
+#[derive(Debug, Serialize)]
+pub struct NudgeReport {
+    pub direction: FilmDirection,
+    pub steps: u8,
+    pub nominal_step_mm: f64,
+    pub status_before: [u8; 8],
+    pub status_after: [u8; 8],
+}
+
+#[derive(Debug, Serialize)]
+pub struct FocusReport {
+    pub current: u8,
+    pub minimum: u8,
+    pub maximum: u8,
+    pub relative_index: u8,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScanFocusReport {
+    pub requested: u8,
+    pub before_scan: u8,
+    pub after_scan: Option<u8>,
+    pub matched_before_and_after: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+pub fn focus_rps10m(position: Option<u8>) -> io::Result<FocusReport> {
+    let _operation = claim_operation()?;
+    let scanner = reflecta_rps10m::transport::Scanner::open_unique()?.identify()?;
+    let focus = match position {
+        Some(value) => scanner.set_focus(value)?,
+        None => scanner.focus_status()?,
     };
+    Ok(FocusReport {
+        current: focus.current,
+        minimum: focus.minimum,
+        maximum: focus.maximum,
+        relative_index: focus.relative_index,
+    })
+}
+
+impl FilmDirection {
+    fn driver(self) -> reflecta_rps10m::film_transport::FilmDirection {
+        use reflecta_rps10m::film_transport::FilmDirection as D;
+        match self {
+            Self::Next => D::Next,
+            Self::Previous => D::Previous,
+        }
+    }
+}
+
+pub fn nudge_rps10m(direction: FilmDirection) -> io::Result<NudgeReport> {
+    nudge_rps10m_steps(direction, 1)
+}
+
+pub fn nudge_rps10m_steps(direction: FilmDirection, steps: u8) -> io::Result<NudgeReport> {
+    if steps == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose at least one fine-positioning step.",
+        ));
+    }
+    let _operation = claim_operation()?;
+    let scanner = reflecta_rps10m::transport::Scanner::open_unique()?.identify()?;
+    let step = scanner
+        .nudge_film_steps(direction.driver(), steps)
+        .map_err(io::Error::other)?;
+    Ok(NudgeReport {
+        direction,
+        steps,
+        nominal_step_mm: reflecta_rps10m::film_nudge::NOMINAL_STEP_MM,
+        status_before: step.status_before,
+        status_after: step.status_after,
+    })
+}
+
+/// Issue one directional movement and report the device's raw status observations.
+pub fn move_rps10m(direction: FilmDirection) -> io::Result<FilmMove> {
+    let _operation = claim_operation()?;
+    let scanner = reflecta_rps10m::transport::Scanner::open_unique()?.identify()?;
+    let receipt = scanner
+        .move_film(direction.driver())
+        .map_err(io::Error::other)?;
+    Ok(FilmMove {
+        direction,
+        expected_index_reported: receipt.expected_index_reported(),
+        status_before: receipt.status_before,
+        status_after: receipt.status_after,
+    })
+}
+
+fn prepare_output(path: &Path) -> io::Result<tempfile::NamedTempFile> {
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -165,15 +318,164 @@ fn write_verified_tiff(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    match path.symlink_metadata() {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "The output path already exists.",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    tempfile::NamedTempFile::new_in(directory)
+}
+
+/// Open a top-left, contiguous RGB16 TIFF for the scan workspace.
+pub fn open_rgb16_tiff(path: &Path) -> io::Result<RawFrame> {
+    open_rgb16_tiff_with_shading(path).map(|(frame, _)| frame)
+}
+
+/// Open an RGB16 TIFF and its optional SilverCraft display calibration.
+pub fn open_rgb16_tiff_with_shading(
+    path: &Path,
+) -> io::Result<(RawFrame, Option<ShadingCalibration>)> {
+    let mut decoder = Decoder::new(File::open(path)?).map_err(io::Error::other)?;
+    let (width, height) = decoder.dimensions().map_err(io::Error::other)?;
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|n| n.checked_mul(6));
+    let tag = |decoder: &mut Decoder<File>, key| -> io::Result<u32> {
+        decoder
+            .find_tag_unsigned(key)
+            .map(|value| value.unwrap_or(1))
+            .map_err(io::Error::other)
+    };
+    if !matches!(bytes, Some(1..=MAX_PLANE_BYTES))
+        || decoder.colortype().map_err(io::Error::other)? != ColorType::RGB(16)
+        || tag(&mut decoder, Tag::Orientation)? != 1
+        || tag(&mut decoder, Tag::PlanarConfiguration)? != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Choose a top-left, packed RGB16 TIFF, up to 1 GiB.",
+        ));
+    }
+    let DecodingResult::U16(pixels) = decoder.read_image().map_err(io::Error::other)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The TIFF has an unsupported sample format.",
+        ));
+    };
+    let shading = (width as usize <= SENSOR_COLUMNS)
+        .then(|| decoder.get_tag_u8_vec(SHADING_TAG).ok())
+        .flatten()
+        .and_then(|bytes| decode_shading_tag(&bytes, width as usize));
+    Ok((RawFrame::new(width, height, pixels)?, shading))
+}
+
+const RPS_DESCRIPTION: &str = "Reflecta RPS 10M family, model 0x0048, firmware 1.70. Native SilverCraft USB capture at 1250 pixels per inch. Top-down scanner-native transmission RGB16, uncorrected by the host. No inversion or assigned color profile.";
+
+// Private TIFF BYTE tag 65023. Format 1 starts with the magic and version below,
+// followed by little-endian binary64 RGB target means and one RGB mean triplet
+// per image column, left to right. Width comes from the same TIFF image directory.
+const SHADING_TAG: Tag = Tag::Unknown(65_023);
+const SHADING_HEADER: &[u8] = b"SilverCraft.Shading\0\x01";
+
+fn encode_shading_tag(shading: &ShadingCalibration) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(SHADING_HEADER.len() + (1 + shading.columns().len()) * 24);
+    bytes.extend_from_slice(SHADING_HEADER);
+    for &value in shading
+        .targets()
+        .iter()
+        .chain(shading.columns().iter().flatten())
+    {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_shading_tag(bytes: &[u8], width: usize) -> Option<ShadingCalibration> {
+    let (triplets, remainder) = bytes.strip_prefix(SHADING_HEADER)?.as_chunks::<24>();
+    let (targets, columns) = triplets.split_first()?;
+    if !remainder.is_empty() || columns.len() != width || width > SENSOR_COLUMNS {
+        return None;
+    }
+    let decode = |triplet: &[u8; 24]| {
+        let (values, _) = triplet.as_chunks::<8>();
+        std::array::from_fn(|channel| f64::from_le_bytes(values[channel]))
+    };
+    ShadingCalibration::from_means(decode(targets), columns.iter().map(decode).collect())
+}
+
+fn write_staged_tiff(
+    frame: &RawFrame,
+    path: &Path,
+    origin: FrameOrigin<'_>,
+    mut file: tempfile::NamedTempFile,
+) -> io::Result<ExportReport> {
+    let (source, description, provenance) = match origin {
+        FrameOrigin::SyntheticReplay => ("synthetic-replay", REPLAY_DESCRIPTION, None),
+        FrameOrigin::NativeRps { .. } => (
+            "reflecta-rps10m-usb",
+            RPS_DESCRIPTION,
+            Some(RPS_DESCRIPTION),
+        ),
+        FrameOrigin::ExternalRgb16Le => (
+            "external-rgb16le",
+            EXTERNAL_DESCRIPTION,
+            Some(EXTERNAL_DESCRIPTION),
+        ),
+    };
+    let focus = match origin {
+        FrameOrigin::NativeRps {
+            focus: Some(readings),
+            ..
+        } => Some(ScanFocusReport {
+            requested: readings.requested,
+            before_scan: readings.before_scan.current,
+            after_scan: readings.after_scan.as_ref().ok().map(|state| state.current),
+            matched_before_and_after: readings.matched_before_and_after(),
+            warning: readings
+                .after_scan
+                .as_ref()
+                .err()
+                .cloned()
+                .or_else(|| readings.release_warning.clone()),
+        }),
+        _ => None,
+    };
+    let description = match &focus {
+        Some(reading) => format!(
+            "{description} Manual focus requested {}, before exposure {}, after exposure {}. Relative focus units.",
+            reading.requested,
+            reading.before_scan,
+            reading
+                .after_scan
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unverified".to_owned())
+        ),
+        None => description.to_owned(),
+    };
+    let shading_bytes = match origin {
+        FrameOrigin::NativeRps {
+            shading: Some(shading),
+            ..
+        } if shading.columns().len() == frame.width() as usize => Some(encode_shading_tag(shading)),
+        _ => None,
+    };
     {
         let mut writer = TiffEncoder::new(file.as_file_mut()).map_err(io::Error::other)?;
         let mut image = writer
             .new_image::<colortype::RGB16>(frame.width(), frame.height())
             .map_err(io::Error::other)?;
         let tags = image.encoder();
-        tags.write_tag(Tag::ImageDescription, description)
+        tags.write_tag(Tag::ImageDescription, description.as_str())
             .map_err(io::Error::other)?;
+        if let Some(bytes) = &shading_bytes {
+            tags.write_tag(SHADING_TAG, bytes.as_slice())
+                .map_err(io::Error::other)?;
+        }
         tags.write_tag(
             Tag::Software,
             concat!("SilverCraft ", env!("CARGO_PKG_VERSION")),
@@ -181,10 +483,22 @@ fn write_verified_tiff(
         .map_err(io::Error::other)?;
         tags.write_tag(Tag::Orientation, 1_u16)
             .map_err(io::Error::other)?;
-        // TIFF encoders may assign a default resolution. Unitless 1:1 explicitly
-        // describes square pixels without assigning an optical DPI to the input.
-        tags.write_tag(Tag::ResolutionUnit, 1_u16)
+        let (unit, resolution) = match origin {
+            FrameOrigin::NativeRps { dpi, .. } => (2, dpi),
+            _ => (1, 1),
+        };
+        tags.write_tag(Tag::ResolutionUnit, unit as u16)
             .map_err(io::Error::other)?;
+        for tag in [Tag::XResolution, Tag::YResolution] {
+            tags.write_tag(
+                tag,
+                Rational {
+                    n: resolution,
+                    d: 1,
+                },
+            )
+            .map_err(io::Error::other)?;
+        }
         image
             .write_data(frame.samples())
             .map_err(io::Error::other)?;
@@ -205,6 +519,14 @@ fn write_verified_tiff(
     if dimensions != (frame.width(), frame.height())
         || color != ColorType::RGB(16)
         || stored_description != description
+    {
+        return Err(mismatch());
+    }
+    if let Some(bytes) = &shading_bytes
+        && decoder
+            .get_tag_u8_vec(SHADING_TAG)
+            .map_err(io::Error::other)?
+            != *bytes
     {
         return Err(mismatch());
     }
@@ -231,6 +553,7 @@ fn write_verified_tiff(
         height: frame.height(),
         bits_per_channel: 16,
         verified_rgb_samples: frame.samples().len(),
+        focus,
     })
 }
 
@@ -257,5 +580,59 @@ mod tests {
         assert!(export_replay(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn shading_roundtrips_without_changing_samples_or_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-native-fixture.tif");
+        let frame = RawFrame::new(2, 1, vec![1, 200, 201, 255, 256, u16::MAX]).unwrap();
+        let shading =
+            ShadingCalibration::from_means([3., 5., 8.], vec![[2., 2., 1.], [3., 7., 8.]]).unwrap();
+        let report = write_verified_tiff(
+            &frame,
+            &path,
+            FrameOrigin::NativeRps {
+                dpi: 1250,
+                shading: Some(&shading),
+                focus: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.provenance, Some(RPS_DESCRIPTION));
+        let mut independent = Decoder::new(File::open(&path).unwrap()).unwrap();
+        assert_eq!(
+            independent
+                .get_tag_ascii_string(Tag::ImageDescription)
+                .unwrap(),
+            RPS_DESCRIPTION,
+        );
+        assert!(
+            matches!(independent.read_image().unwrap(), DecodingResult::U16(v) if v == frame.samples()),
+        );
+        assert_eq!(
+            open_rgb16_tiff_with_shading(&path).unwrap(),
+            (frame.clone(), Some(shading)),
+        );
+        assert_eq!(open_rgb16_tiff(&path).unwrap(), frame);
+    }
+
+    #[test]
+    fn ignores_an_external_tiffs_incompatible_shading_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-external-fixture.tif");
+        let pixels = [12, 513, u16::MAX];
+        let mut file = File::create(&path).unwrap();
+        let mut writer = TiffEncoder::new(&mut file).unwrap();
+        let mut image = writer.new_image::<colortype::RGB16>(1, 1).unwrap();
+        image
+            .encoder()
+            .write_tag(SHADING_TAG, b"Other TIFF metadata".as_slice())
+            .unwrap();
+        image.write_data(&pixels).unwrap();
+        drop(file);
+        let (opened, shading) = open_rgb16_tiff_with_shading(&path).unwrap();
+        assert_eq!(opened.samples(), &pixels);
+        assert!(shading.is_none());
     }
 }

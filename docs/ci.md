@@ -16,6 +16,10 @@ The maintainer selected standard GitHub-hosted runners for the private prototype
 
 During private development, standard runners draw from the organization's included compute allowance. The organization had a zero-dollar Actions overage budget with a hard stop when the prototype was set up. A job may stop at the limit. Check the current budget before dispatching the matrix. [Hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) · [Plan allowances](https://docs.github.com/en/billing/reference/product-usage-included)
 
+## Package a private release
+
+Push the reviewed commit and its matching version tag. Dispatch **Desktop builds** on that tag with hosted machines and `publish_release=true`. The release job checks the tag and Cargo version, packages all six native artifacts, and verifies all uploaded SHA-256 digests before publishing in the private repository. Download the matching architecture and verify it against `SHA256SUMS`. The current Intel Mac uses `x86_64-apple-darwin`.
+
 ## PC2021 and mac-mini-m4
 
 At bootstrap GitHub reported zero available repository runners. TerraCraft's PC2021 build environment runs under Linux x86-64 in WSL2/Docker. Its existing registration is for GitLab. Both machines were reachable by SSH. PC2021's dedicated WSL service account requires its own access. The Mac mini's existing login is a personal administrator account, so a separate standard build account or prepared VM is needed there. SilverCraft can use PC2021 for native Linux x86-64 artifacts and mac-mini-m4 for macOS ARM64 once they are registered with GitHub.

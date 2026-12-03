@@ -25,6 +25,36 @@ struct ExportArgs {
     filename: String,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MoveArgs {
+    /// A step relative to the current frame index.
+    direction: crate::FilmDirection,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ScanArgs {
+    filename: String,
+    /// Optional manual focus, 1 through 30 on the measured scanner.
+    focus: Option<u8>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NudgeArgs {
+    direction: crate::FilmDirection,
+    /// A single relative adjustment. Defaults to one nominal 0.106 mm step.
+    steps: Option<u8>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FocusArgs {
+    /// Omit to read the current position. Specify 1 through 30 to set manual focus.
+    position: Option<u8>,
+}
+
 fn output_path(dir: &Path, name: &str) -> io::Result<PathBuf> {
     // Use the same portable basename grammar on all operating systems. This
     // also excludes drive letters, device paths, alternate streams, and '..'.
@@ -70,11 +100,74 @@ fn tool_result<T: serde::Serialize>(result: io::Result<T>) -> Result<CallToolRes
 #[tool_router]
 impl Server {
     #[tool(
-        description = "List attached USB devices matching known scanner families. Hardware capture is unavailable.",
+        description = "List matching USB scanner families without opening a device. Native reflecta capture requires a separate identity check.",
         annotations(read_only_hint = true)
     )]
     fn list_devices(&self) -> Result<CallToolResult, ErrorData> {
         tool_result(crate::scanner_candidates())
+    }
+
+    #[tool(
+        description = "Scan the film currently in the reflecta RPS 10M gate at 1250 ppi. Starts one optical scan, leaves the film position unchanged and saves a verified new RGB16 TIFF."
+    )]
+    async fn scan_current_frame(
+        &self,
+        Parameters(args): Parameters<ScanArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let path = output_path(&self.output_dir, &args.filename);
+        tool_result(
+            tokio::task::spawn_blocking(move || {
+                path.and_then(|path| crate::scan_rps10m_with_focus(&path, args.focus))
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
+        )
+    }
+
+    #[tool(
+        description = "Request one film-transport step to the next or previous frame. The strip can leave the rollers at an end. Check position optically before the next request.",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    async fn move_film(
+        &self,
+        Parameters(args): Parameters<MoveArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        tool_result(
+            tokio::task::spawn_blocking(move || crate::move_rps10m(args.direction))
+                .await
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
+        )
+    }
+
+    #[tool(
+        description = "Read the focus range, or set and read back a manual focus position on the loaded strip."
+    )]
+    async fn focus(
+        &self,
+        Parameters(args): Parameters<FocusArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        tool_result(
+            tokio::task::spawn_blocking(move || crate::focus_rps10m(args.position))
+                .await
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
+        )
+    }
+
+    #[tool(
+        description = "Shift film by a small number of relative motor steps to align the frame border. Check the result optically.",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    async fn nudge_film(
+        &self,
+        Parameters(args): Parameters<NudgeArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        tool_result(
+            tokio::task::spawn_blocking(move || {
+                crate::nudge_rps10m_steps(args.direction, args.steps.unwrap_or(1))
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
+        )
     }
 
     #[tool(
@@ -97,7 +190,7 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("silvercraft", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Discover USB scanner families and export synthetic replay TIFFs. Exports are verified and never replace files.")
+            .with_instructions("Discover USB scanners, scan the current reflecta film gate, move the film, and export a synthetic replay. Each TIFF requires a new filename.")
     }
 }
 

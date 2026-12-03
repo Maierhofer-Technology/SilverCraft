@@ -41,6 +41,9 @@ fn discover_and_export_over_stdio() {
     let tools = tools["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| tool["name"] == "export_replay"));
     assert!(tools.iter().any(|tool| tool["name"] == "list_devices"));
+    for name in ["scan_current_frame", "move_film", "focus", "nudge_film"] {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
     for (id, name, fails) in [
         (3, "target.tiff", false),
         (4, "target.tiff", true),

@@ -2,7 +2,7 @@
 
 SilverCraft is a private Rust and egui workbench for preserving film from older slide and negative scanners. The first target is the reflecta RPS 10M, followed by the Epson Perfection V850 Pro. SilverCraft is a working name.
 
-**Try it today:** open the workbench, inspect the attached scanner families, invert the synthetic negative in the preview, and export the original 16-bit RGB frame as TIFF. The sample values are verified after encoding. On the bench, the app recognizes the attached reflecta USB bridge. Acquiring film through that bridge is the first open milestone.
+SilverCraft 0.1.0 scans the current film gate on the bench-tested reflecta RPS 10M at 1250 ppi. Open **Capture → Scan current frame…** to save one uncorrected 16-bit RGB TIFF. **Next frame** and **Previous frame** step through the loaded strip. Check the gate between steps, especially near a strip end. **Open TIFFs…** lets you select multiple captures and switch between them in the Frames sidebar. **Inspect → Negative to positive** changes only the preview.
 
 ![SilverCraft workbench showing the detected USB bridge and a synthetic negative](docs/media/scan-workspace.png)
 
@@ -14,7 +14,13 @@ Install Rust with Cargo, rustfmt, and Clippy. CI pins its compiler in the setup 
 cargo run --locked
 cargo run --locked -- list-devices
 cargo run --locked -- export-replay sample.tif
+cargo run --locked -- scan-rps10m frame-01.tif
+cargo run --locked -- view frame-01.tif
 ```
+
+`silvercraft film-status-rps10m` reads the eight-byte hardware status without moving film. `silvercraft move-rps10m next` requests one movement toward the next frame. Exposed frame numbering and transport distance depend on loading and strip position. Capture and movement are explicit, separate operations.
+
+For manual focus, open **Position & focus** or run `silvercraft scan-rps10m frame-01.tif --focus 15`. The loaded bench unit accepts positions 1 through 30. A manual scan sets the chosen position before acquisition and records the focus readback. Fine positioning uses `silvercraft nudge-rps10m next 1` or `previous`. Each motor step is nominally 0.106 mm. Check the visible border in a scan to measure its optical effect. Select a step count for one request to correct a larger offset.
 
 For a separately acquired, tightly packed 16-bit RGB plane, the bench CLI also accepts `silvercraft export-rgb16le <width> <height> <input.raw> <new.tif>`. The resulting TIFF records its external origin. See the [frame contract](docs/architecture.md).
 
@@ -35,7 +41,7 @@ Use the same binary as an MCP stdio server. Pick an existing directory for expor
 }
 ```
 
-`list_devices` lists matching USB families and capture availability. `export_replay` accepts a single filename such as `{"filename":"frame-001.tif"}` and returns the dimensions and verified sample count. Each export needs a new filename.
+`list_devices` lists matching USB families. `scan_current_frame` writes the current gate to a new TIFF. `move_film` takes a `direction` of `next` or `previous` and returns the status readings before and after the movement. `export_replay` accepts a single filename such as `{"filename":"frame-001.tif"}` and returns the dimensions and verified sample count. Each export needs a new filename.
 
 ## Join the project
 

@@ -1,6 +1,6 @@
 # Roadmap
 
-The first milestone is complete when a physical RPS 10M produces one reusable frame through the independent Rust driver. The workbench can already exercise the export path with a deterministic test frame. Hardware status belongs in the relevant issue with the machine, firmware, acquisition settings, and observed result.
+The first milestone is complete when a physical RPS 10M produces one reusable frame through the independent Rust driver. The private 0.1.0 workbench includes native 1250 ppi capture and a deterministic software replay. Hardware status belongs in the relevant issue with the machine, firmware, acquisition settings, and observed result.
 
 | Milestone | Demonstration and exit criteria |
 | --- | --- |

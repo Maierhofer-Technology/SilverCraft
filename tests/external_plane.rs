@@ -87,3 +87,24 @@ fn cli_rejects_malformed_sizes_without_creating_output() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
+
+#[test]
+fn scan_rejects_existing_output_before_opening_usb() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("existing.tif");
+    std::fs::write(&target, b"preserve").unwrap();
+    let error = silvercraft::scan_rps10m(&target).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(target).unwrap(), b"preserve");
+}
+
+#[test]
+fn viewer_reads_all_archival_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("view.tif");
+    silvercraft::export_replay(&target).unwrap();
+    assert_eq!(
+        silvercraft::open_rgb16_tiff(&target).unwrap(),
+        scanner_interface::replay_frame()
+    );
+}

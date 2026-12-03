@@ -1,11 +1,11 @@
 # Capture architecture
 
-The desktop and CLI link the same Rust library. The MCP server is a stdio mode of the same executable. A client starts its own process with an existing export directory. The server lists scanner families and writes a new verified replay TIFF there. It has no network listener.
+The desktop and CLI link the same Rust library. The MCP server is a stdio mode of the same executable. A client starts its own process with an existing export directory. The server lists scanner families, scans the current film gate to a new verified TIFF, moves the strip on an explicit directional request, and exports synthetic replay frames. It has no network listener.
 
 | Component | Owned behavior |
 | --- | --- |
 | [scanner-interface](https://github.com/Maierhofer-Technology/scanner-interface) | Native USB enumeration via nusb, device descriptors, checked packed RGB16 sample buffers, frame-source contract, deterministic replay |
-| [reflecta-rps10m](https://github.com/Maierhofer-Technology/reflecta-rps10m) | Candidate identification, repeatable descriptor observations, and future transport and acquisition for this scanner family |
+| [reflecta-rps10m](https://github.com/Maierhofer-Technology/reflecta-rps10m) | Passive discovery, guarded firmware and model identification, measured RGB16 capture, and directional strip transport |
 | [epson-v850](https://github.com/Maierhofer-Technology/epson-v850) | Candidate identification and future transparency-unit acquisition |
 | SilverCraft core | Candidate discovery, explicit capture provenance, TIFF encoding, sample comparison, and no-overwrite publication |
 | Desktop / CLI / MCP | Interactive inspection and preview, shell automation, and tool discovery with structured results |
