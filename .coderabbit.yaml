@@ -1,14 +1,36 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 language: en-US
+enable_free_tier: true
+tone_instructions: >-
+  Be constructive and specific. Lead with the impact on contributors or users
+  and suggest a focused, actionable fix.
 reviews:
   profile: chill
+  auto_approvals:
+    enabled: false
   auto_review:
     enabled: true
+    auto_incremental_review: true
     drafts: false
   path_instructions:
     - path: "drivers/**"
-      instructions: "Check device identity evidence, capture capability claims, transfer bounds, cancellation, and the provenance of protocol facts."
+      instructions: >-
+        Check that protocol facts cite public specifications or independent
+        observations and that fixtures were made independently. Flag private
+        traces, vendor binaries, personal images, or unsupported hardware claims.
+        Check device identity evidence, transfer bounds, cancellation, and
+        recovery after disconnects.
     - path: "src/**"
-      instructions: "Check lossless sample preservation, explicit fixture labeling, consistent behavior across the desktop and MCP, and safe output-file handling."
+      instructions: >-
+        Check for lossless sample preservation, clear labeling of synthetic data,
+        consistent behavior across desktop, CLI, and MCP, and safe file handling.
+        Check package version selection and artifact verification for updates.
     - path: ".github/**"
-      instructions: "Check runner isolation, permissions, private repository access, and which events can publish artifacts or use lab machines."
+      instructions: >-
+        Check scoped permissions, runner isolation for fork pull requests, access
+        to private repositories, and which events can use lab machines or publish
+        artifacts and releases.
+  tools:
+    # Rust checks already runs Clippy across all four workspaces.
+    clippy:
+      enabled: false

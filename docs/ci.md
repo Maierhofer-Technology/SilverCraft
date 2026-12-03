@@ -20,7 +20,13 @@ During private development, standard runners draw from the organization's includ
 
 Push the reviewed commit and its matching version tag. Dispatch **Desktop builds** on that tag with hosted machines and `publish_release=true`. The release job checks the tag and Cargo version, packages all six native artifacts, and verifies all uploaded SHA-256 digests before publishing in the SilverCraft repository. Download the matching architecture and verify it against `SHA256SUMS`. The current Intel Mac uses `x86_64-apple-darwin`.
 
-The matrix creates macOS DMGs with an Applications link, per-user NSIS Windows installers, and native-architecture Debian packages. Portable archives are retained. The app and scanner workers use separate version numbers. Publish a driver update from `reflecta-rps10m-vX.Y.Z` after merging its canonical subtree. Driver-only releases do not replace the latest app release. The update dialog follows the stable release channel and verifies the installer digest before offering it. [SolidCraft release workflow reference](https://github.com/tangency-labs/solidcraft/blob/main/docs/releasing.md)
+The matrix creates macOS DMGs with an Applications link, per-user NSIS Windows installers, native-architecture Debian packages, and portable archives. The app update dialog follows the stable SilverCraft release channel and verifies the installer digest before offering it. [SolidCraft release workflow reference](https://github.com/tangency-labs/solidcraft/blob/main/docs/releasing.md)
+
+Publish reflecta worker updates from a matching `vX.Y.Z` tag in the standalone driver repository. Its **Native scanner workers** workflow builds the workers for the driver manager. SilverCraft v0.1.1 continues to use its original release feed. [reflecta RPS 10M releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases)
+
+## Review and merge
+
+Open a pull request against `main`. GitHub requests the maintainer through `CODEOWNERS`. The maintainer merges after **Rust checks** passes and review conversations are resolved. CodeRabbit provides review feedback. When it does not start automatically, comment `@coderabbitai review` on the pull request.
 
 ## PC2021 and mac-mini-m4
 

@@ -18,6 +18,8 @@ SilverCraft brings older film and slide scanners back into a modern workflow. It
 
 Verify packages with the release's `SHA256SUMS`. SilverCraft checks for a newer stable app release at startup when enabled in Settings. Use **File → Check for updates…** to check manually. The app downloads and verifies the matching installer, then opens it on your request.
 
+Use **Scanner drivers…** in SilverCraft to install or update the worker for your platform. The reflecta worker has its own release schedule. [reflecta RPS 10M driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases)
+
 | Scanner | Current support |
 | --- | --- |
 | reflecta RPS 10M | Firmware 1.70 was tested on an Intel Mac at 1250 ppi, including RGB16 capture, film transport, fine positioning, and manual focus. |

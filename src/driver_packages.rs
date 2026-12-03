@@ -9,7 +9,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-const REPO: &str = "Maierhofer-Technology/SilverCraft";
+const APP_REPO: &str = "Maierhofer-Technology/SilverCraft";
+const DRIVER_REPO: &str = "Maierhofer-Technology/reflecta-rps10m";
 const LIMIT: u64 = 16 * 1024 * 1024;
 const APP_LIMIT: u64 = 128 * 1024 * 1024;
 const DRIVER: &str = "silvercraft-reflecta-rps10m";
@@ -85,7 +86,7 @@ impl Store {
     }
 
     pub fn check(&self) -> io::Result<Option<Available>> {
-        Ok(newest(releases()?, platform()?))
+        Ok(newest(releases(DRIVER_REPO)?, platform()?))
     }
 
     /// Downloads a worker to an immutable version path. Activation is an atomic pointer update.
@@ -207,7 +208,7 @@ impl AppUpdate {
             format!("silvercraft-{target}.deb")
         };
         let mut best = None;
-        for release in releases()?
+        for release in releases(APP_REPO)?
             .into_iter()
             .filter(|release| !release.draft && !release.prerelease)
         {
@@ -233,7 +234,7 @@ impl AppUpdate {
                 .filter(|digest| valid_digest(digest))
             {
                 let url = format!(
-                    "https://github.com/{REPO}/releases/download/{}/{}",
+                    "https://github.com/{APP_REPO}/releases/download/{}/{}",
                     release.tag_name, filename
                 );
                 best = Some((
@@ -271,10 +272,10 @@ impl AppUpdate {
     }
 }
 
-fn releases() -> io::Result<Vec<GitHubRelease>> {
+fn releases(repo: &str) -> io::Result<Vec<GitHubRelease>> {
     let response = tempfile::NamedTempFile::new()?;
     download(
-        &format!("https://api.github.com/repos/{REPO}/releases?per_page=30"),
+        &format!("https://api.github.com/repos/{repo}/releases?per_page=30"),
         LIMIT,
         response.path(),
     )?;
@@ -325,50 +326,35 @@ fn newest(releases: Vec<GitHubRelease>, target: &str) -> Option<Available> {
         .filter(|release| !release.draft && !release.prerelease)
     {
         let tag = release.tag_name;
-        if !tag
+        let Some(version) = tag
             .strip_prefix('v')
-            .or_else(|| tag.strip_prefix("reflecta-rps10m-v"))
-            .is_some_and(|version| Version::parse(version).is_ok())
+            .and_then(|version| Version::parse(version).ok())
+            .filter(|version| version.pre.is_empty() && version.build.is_empty())
+        else {
+            continue;
+        };
+        if newest
+            .as_ref()
+            .is_some_and(|(current, _)| version <= *current)
         {
             continue;
         }
-        for asset in release.assets {
-            let Some(version) = asset
-                .name
-                .strip_prefix(&format!("{DRIVER}-v"))
-                .and_then(|value| value.strip_suffix(&ending))
-                .and_then(|version| Version::parse(version).ok())
-            else {
-                continue;
-            };
-            let Some(sha256) = asset
-                .digest
-                .as_deref()
-                .and_then(|value| value.strip_prefix("sha256:"))
-                .filter(|value| valid_digest(value))
-            else {
-                continue;
-            };
-            if asset.state != "uploaded"
-                || asset.size == 0
-                || asset.size > LIMIT
-                || !version.pre.is_empty()
-                || !version.build.is_empty()
-                || newest
-                    .as_ref()
-                    .is_some_and(|(current, _)| version <= *current)
-            {
-                continue;
-            }
+        let filename = format!("{DRIVER}-v{version}{ending}");
+        if let Some(asset) = release.assets.into_iter().find(|asset| {
+            asset.name == filename && asset.state == "uploaded" && (1..=LIMIT).contains(&asset.size)
+        }) && let Some(sha256) = asset
+            .digest
+            .as_deref()
+            .and_then(|value| value.strip_prefix("sha256:"))
+            .filter(|value| valid_digest(value))
+        {
             let package = Package {
                 version: version.to_string(),
                 size: asset.size,
                 sha256: sha256.to_owned(),
             };
-            let url = format!(
-                "https://github.com/{REPO}/releases/download/{tag}/{}",
-                asset.name
-            );
+            let url =
+                format!("https://github.com/{DRIVER_REPO}/releases/download/{tag}/{filename}");
             newest = Some((version, Available { package, url }));
         }
     }
@@ -465,12 +451,12 @@ fn download(url: &str, max_bytes: u64, destination: &Path) -> io::Result<()> {
         .map_err(|error| {
             io::Error::new(
                 error.kind(),
-                format!("Could not run curl for the driver download: {error}"),
+                format!("Could not run curl for the GitHub download: {error}"),
             )
         })?;
     if !status.success() {
         return Err(io::Error::other(
-            "Could not download from the SilverCraft releases. Check the connection and try again.",
+            "Could not download from GitHub Releases. Check the connection and try again.",
         ));
     }
     Ok(())
@@ -490,7 +476,8 @@ mod tests {
 
     #[test]
     fn selects_only_newest_compatible_hashed_worker() {
-        let target = "x86_64-apple-darwin";
+        let target = platform().unwrap();
+        let protocol = reflecta_rps10m::worker::PROTOCOL;
         let release =
             |tag: &str, version: &str, digest: bool, protocol, prerelease| GitHubRelease {
                 tag_name: tag.into(),
@@ -505,15 +492,32 @@ mod tests {
             };
         let best = newest(
             vec![
-                release("v0.1.1", "0.1.0", true, 1, false),
-                release("reflecta-rps10m-v0.1.1", "0.1.1", true, 1, false),
-                release("v0.2.0", "0.2.0", false, 1, false),
-                release("v0.3.0", "0.3.0", true, 2, false),
-                release("v0.4.0", "0.4.0", true, 1, true),
+                release("v0.1.0", "0.1.0", true, protocol, false),
+                release("v0.1.1", "0.1.1", true, protocol, false),
+                release("v0.2.0", "0.2.0", false, protocol, false),
+                release("v0.3.0", "0.3.0", true, protocol + 1, false),
+                release("v0.4.0", "0.4.0", true, protocol, true),
+                release("v0.5.0", "0.5.1", true, protocol, false),
+                release("reflecta-rps10m-v0.6.0", "0.6.0", true, protocol, false),
             ],
             target,
         )
         .unwrap();
         assert_eq!(best.package.version, "0.1.1");
+        assert_eq!(
+            best.url,
+            format!(
+                "https://github.com/Maierhofer-Technology/reflecta-rps10m/releases/download/v0.1.1/silvercraft-reflecta-rps10m-v0.1.1-p{protocol}-{target}{}",
+                extension()
+            )
+        );
+        assert!(update_available(
+            &Package {
+                version: "0.1.0".into(),
+                ..best.package.clone()
+            },
+            &best
+        ));
+        assert!(!update_available(&best.package, &best));
     }
 }
