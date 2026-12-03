@@ -3,6 +3,8 @@
 
 use scanner_interface::UsbDevice;
 
+pub mod inquiry;
+
 /// Published identifier pair for the RPS 10M / PrimeFilm XAs USB bridge.
 pub const USB_ID: (u16, u16) = (0x05e3, 0x0144);
 
