@@ -1,6 +1,6 @@
 # reflecta RPS 10M
 
-This Rust backend detects USB family candidates for the reflecta RPS 10M and Pacific Image PrimeFilm XAs. It supports discovery and standard USB descriptor inspection. A standalone experimental example can request a five-byte INQUIRY header from the measured revision. Film capture, calibration, focusing, film advance, and ejection are pending.
+This Rust backend detects USB family candidates for the reflecta RPS 10M and Pacific Image PrimeFilm XAs. It supports discovery and standard USB descriptor inspection. Standalone examples query the INQUIRY header and vendor prefix on the measured revision. The library provides a fixed current-frame RGB16 acquisition and separate directional film transport for the measured `PIE` / `MF Scanner` firmware `1.70` and family code `0x0048`.
 
 Place the shared crate in a sibling directory named `scanner-interface`. From this checkout run:
 
@@ -29,15 +29,34 @@ On December 3, 2026, the Rust probe on Intel macOS observed one attached candida
 | Bulk endpoints | `0x81` IN and `0x02` OUT, each 512-byte maximum packet |
 | Interrupt endpoint | `0x83` IN, 1-byte maximum packet |
 
-A separate identity-only bench observation yielded the standard INQUIRY prefix `06 00 02 01 b4`. Its peripheral type is `0x06`, its version byte is `0x02`, and its response format is 1. The device advertised 185 bytes in total. Only the five-byte prefix was verified. The exact product, firmware revision, and scanner-specific model remain unknown.
+The observed standard INQUIRY header was `06 00 02 01 b4`. It advertises 185 bytes and reports peripheral type 6, version byte 2, and response format 1. A separate physical reference run obtained 184 bytes. The measured fields reported vendor `PIE`, product `MF Scanner`, firmware `1.70`, and little-endian discriminator `0x0048` at offsets 116–117. The reference classifies this as the reflecta RPS 10M / PrimeFilm XAs family. That family code is shared across retail names. The final advertised byte was outside the requested allocation.
 
-Decode a separately obtained standard INQUIRY reply offline with `cargo run --locked --example decode-inquiry -- inquiry.bin`. Five bytes suffice for the header. If at least 36 bytes of a format-2 response are available, the tool also reports its standard vendor, product, and revision strings. Interpreting this unit's format-1 identity fields requires a separate complete observation.
+Decode a separately obtained standard INQUIRY reply offline with `cargo run --locked --example decode-inquiry -- inquiry.bin`. Five bytes suffice for the header. If at least 36 bytes of a format-2 response are available, the tool also reports its standard vendor, product, and revision strings.
 
-## Experimental header probe
+## Experimental identity diagnostics
 
-The `probe-header` example is a bench tool for the measured bridge revision and descriptor layout. Run it without arguments for help. On an idle, recovered unit with other scanner clients closed, an operator can request one five-byte header with `cargo run --locked --example probe-header -- --execute`. It claims interface 0, checks the command-ready status, gates five bytes, consumes the bulk packet, and reads the completion status before inspecting the header. nusb requires a 512-byte host buffer on this endpoint. A success requires exactly five matching bytes and completion status zero. The example uses one-second transfer timeouts and exits on error. Keep any error and observed scanner state with the bench record before trying another client.
+The examples require the measured USB IDs, bridge revision, active configuration, interface, alternate setting, and endpoints. Run either without arguments for help. On an idle, recovered unit with other scanner clients closed, an operator can choose the allocation:
 
-The reference's initial register writes and five-byte header were observed on hardware across separate claims. The final status read came from a simulation. The same-claim sequence and its failure paths have been tested with a fake transport. A normal app launch or enumeration never invokes this example. The example requests neither a second INQUIRY allocation nor a scan, and sends no recovery commands. [Observation and evidence limits](docs/inquiry-observation.md)
+```sh
+cargo run --locked --example probe-header -- --execute
+cargo run --locked --example identify-prefix -- --execute
+```
+
+`probe-header` requests only five bytes. `identify-prefix` completes and validates the same five-byte header before requesting the observed 184-byte vendor prefix in the same interface claim. It checks the second header and actual length before reading identity text and the discriminator. A different discriminator is reported as an unknown family. Both commands print the first header bytes received if completion or validation then fails.
+
+The native five-byte probe reached the bulk read and observed completion status `0x03`. In a controlled reference simulation the same status caused additional read-only polls until `0x00`. Each Rust command polls only the same status register after `0x03` and limits completion to 64 reads or two seconds. Each individual transfer has at most a one-second timeout. The gate sets the requested reply length. nusb supplies a 512-byte host buffer. The simulated tests cover repeated busy responses, time and count limits, unexpected statuses, incomplete packets, and the second allocation. A normal app launch or enumeration never invokes these bench commands. [Observation and evidence limits](docs/inquiry-observation.md)
+
+## Capture and film transport
+
+Open a unique candidate with `transport::Scanner::open_unique()` and call `identify()` to obtain an exclusively claimed `IdentifiedScanner`. Each operation checks the measured firmware and family and consumes the claim. `acquisition::capture_current_frame` uses the 1,250 ppi color settings from the physical reference pass. On the physical RPS 10M, this native Rust path passed identity validation and returned 1,775 × 1,196 pixels with 6,368,700 preserved RGB16 samples.
+
+`IdentifiedScanner::film_status()` reads eight raw status bytes. `IdentifiedScanner::move_film(FilmDirection::Next)` requests the next relative strip index. `FilmDirection::Previous` requests the preceding index. Each operation checks a loaded strip, sends one movement request and reads the resulting status. The receipt exposes both raw readings. `expected_index_reported()` checks whether the scanner still reports a loaded strip and the expected neighboring index. At index zero the driver rejects a previous request. On the bench, the operator watched the loaded strip move one frame to the right as a native next request changed the index from 0 to 1. Previous from a positive index has been verified in simulation. Use the viewing window or a scan to identify the resulting image. [Bench procedure](BENCH.md#verify-film-transport)
+
+## Manual optical focus
+
+`IdentifiedScanner::focus_status()` reads the reported focus and range on a loaded strip. `IdentifiedScanner::set_focus(position)` sends one absolute setting, waits for readiness, and checks that the same strip index reports the requested focus. The selectable range on the measured unit is 1 through 30. A newly positioned strip can report current focus 0.
+
+Use `acquisition::capture_current_frame_with_focus(scanner, Some(position))` for a scan at a selected position. It sends that focus setting before starting optics and checks it against the same strip index. It reads focus again after acquiring all image data. `CurrentFrame::focus` contains both observations or the post-scan diagnostic if the device could no longer be read. The complete image survives a failed post-scan focus read. Ordinary capture without a manual selection retains the reference default of 1. Focus units are device positions. [Bench evidence](BENCH.md#verify-manual-focus)
 
 Contributors can share redacted identity observations and synthetic protocol fixtures. Keep unrelated USB traffic, serial numbers, vendor files, and personal film images out of shared captures.
 

@@ -1,9 +1,17 @@
-//! Passive discovery for the reflecta RPS 10M / PrimeFilm XAs family.
+//! USB discovery, identity checks, and bounded acquisition for the measured
+//! reflecta RPS 10M / PrimeFilm XAs family bridge.
 #![forbid(unsafe_code)]
 
 use scanner_interface::UsbDevice;
 
+pub mod acquisition;
+pub mod calibration;
+pub mod film_nudge;
+pub mod film_transport;
+pub mod focus;
+mod identity_transaction;
 pub mod inquiry;
+pub mod transport;
 
 /// Published identifier pair for the RPS 10M / PrimeFilm XAs USB bridge.
 pub const USB_ID: (u16, u16) = (0x05e3, 0x0144);

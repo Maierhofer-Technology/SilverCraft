@@ -4,12 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
-description = "Discovery for the reflecta RPS 10M film scanner family"
+description = "Native USB discovery and acquisition for the reflecta RPS 10M scanner family"
 
 [dependencies]
-scanner-interface = { version = "0.1.0", path = "../scanner-interface" }
-
-[dev-dependencies]
 nusb = "0.2"
+scanner-interface = { version = "0.1.0", path = "../scanner-interface" }
 
 [workspace]
