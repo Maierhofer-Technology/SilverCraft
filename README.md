@@ -32,3 +32,5 @@ On December 3, 2026, the Rust probe on Intel macOS observed one attached candida
 These endpoint descriptors do not identify the framing, a model inquiry, or the packing of image data. The next bench experiment is to observe a reference driver's identity-only operation on an idle unit. Record the request, reply, status, timeouts, firmware identity, and any physical activity. Repeat after reconnecting. An independent implementer can then reproduce the observed transaction and compare its identity reply before enabling a scan.
 
 Contributors can share redacted identity observations and synthetic protocol fixtures. Keep unrelated USB traffic, serial numbers, vendor files, and personal film images out of shared captures.
+
+The [bench procedure](BENCH.md) covers device-scoped traffic capture, offline identity decoding, and comparison of a physical scan with an independently decoded image export.
