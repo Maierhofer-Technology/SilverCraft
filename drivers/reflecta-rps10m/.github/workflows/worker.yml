@@ -1,6 +1,11 @@
 name: Native scanner workers
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the selected version tag after all six worker builds pass.
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -27,7 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Maierhofer-Technology/SilverCraft
-          ref: v0.1.1
+          ref: a6bbb326d942e1ebe8dac0c05e1ed35df1f029d6 # SilverCraft v0.1.1
           sparse-checkout: drivers/scanner-interface
           path: silvercraft
           persist-credentials: false
@@ -61,3 +66,138 @@ jobs:
           path: reflecta-rps10m/package/
           retention-days: 7
           if-no-files-found: error
+  release:
+    name: Publish verified worker release
+    needs: worker
+    if: inputs.publish_release && github.repository == 'Maierhofer-Technology/reflecta-rps10m'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: reflecta-worker-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate tag and assemble workers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as manifest:
+              print(tomllib.load(manifest)["package"]["version"])
+          PY
+          )
+          if [[ "$GITHUB_REF_TYPE" != tag || "$GITHUB_REF_NAME" != "v$version" ||
+              ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Select the stable tag v$version to publish this worker." >&2
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          targets=(
+            aarch64-apple-darwin x86_64-apple-darwin
+            aarch64-pc-windows-msvc x86_64-pc-windows-msvc
+            aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu
+          )
+          artifacts="$RUNNER_TEMP/reflecta-artifacts"
+          packages="$RUNNER_TEMP/reflecta-release"
+          download_args=()
+          for target in "${targets[@]}"; do
+            download_args+=(--name "reflecta-rps10m-$target")
+          done
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir "$artifacts" "${download_args[@]}"
+          mkdir -p "$packages"
+          files=()
+          shopt -s nullglob dotglob
+          for target in "${targets[@]}"; do
+            directory="$artifacts/reflecta-rps10m-$target"
+            entries=("$directory"/*)
+            suffix=''
+            if [[ "$target" == *-pc-windows-msvc ]]; then suffix=.exe; fi
+            file="silvercraft-reflecta-rps10m-v$version-p1-$target$suffix"
+            test "${#entries[@]}" = 1
+            test -s "$directory/$file"
+            cp -- "$directory/$file" "$packages/$file"
+            files+=("$file")
+          done
+          cd "$packages"
+          sha256sum -- "${files[@]}" > SHA256SUMS
+      - name: Publish the verified draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          repo="repos/$GITHUB_REPOSITORY"
+          marker="<!-- reflecta-worker:$GITHUB_RUN_ID:$GITHUB_SHA -->"
+          verify_ref() {
+            local object sha
+            object=$(gh api "$repo/git/ref/tags/$tag" --jq .object)
+            while [[ "$(jq -r .type <<< "$object")" == tag ]]; do
+              sha=$(jq -er .sha <<< "$object")
+              object=$(gh api "$repo/git/tags/$sha" --jq .object)
+            done
+            jq -e --arg sha "$GITHUB_SHA" '.type == "commit" and .sha == $sha' <<< "$object" >/dev/null
+          }
+          verify_ref
+          matching=$(gh api --paginate --slurp "$repo/releases?per_page=100" |
+            jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)]')
+          if [[ "$(jq length <<< "$matching")" == 0 ]]; then
+            notes=$(printf '%s\n\n%s\n' \
+              'Protocol 1 worker for the reflecta RPS 10M. In SilverCraft 0.1.2 or newer, open Scanner Drivers to install or update it. SHA256SUMS contains the checksums for all six downloads.' \
+              "$marker")
+            matching=$(gh api --method POST "$repo/releases" --jq '[.]' \
+              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="reflecta RPS 10M $tag" \
+              -F draft=true -f body="$notes")
+          fi
+          if ! jq -e --arg marker "$marker" --arg tag "$tag" --arg sha "$GITHUB_SHA" '
+            length == 1 and (.[0] | .draft == true and .author.login == "github-actions[bot]" and
+            .tag_name == $tag and .target_commitish == $sha and (.body | contains($marker)))
+          ' <<< "$matching" >/dev/null; then
+            echo "The existing release for $tag is outside this workflow run's draft." >&2
+            exit 1
+          fi
+          release_id=$(jq -er '.[0].id' <<< "$matching")
+          release_path="$repo/releases/$release_id"
+          assets_path="$release_path/assets?per_page=100"
+          upload_url="https://uploads.github.com/$release_path/assets"
+          cd "$RUNNER_TEMP/reflecta-release"
+          files=(silvercraft-reflecta-rps10m-v* SHA256SUMS)
+          test "${#files[@]}" = 7
+          expected=$(
+            for file in "${files[@]}"; do
+              digest=$(sha256sum -- "$file")
+              jq -nc --arg name "$file" --arg digest "sha256:${digest%% *}" \
+                '{name: $name, digest: $digest, state: "uploaded"}'
+            done | jq -sc 'sort_by(.name)'
+          )
+          assets=$(gh api "$assets_path")
+          jq -e --argjson expected "$expected" '
+            all(.[]; .name as $name | any($expected[]; .name == $name))
+          ' <<< "$assets" >/dev/null
+          for file in "${files[@]}"; do
+            existing=$(jq -c --arg name "$file" '.[] | select(.name == $name)' <<< "$assets")
+            wanted=$(jq -c --arg name "$file" '.[] | select(.name == $name)' <<< "$expected")
+            if [[ -n "$existing" ]]; then
+              if jq -e --argjson wanted "$wanted" '{name, digest, state} == $wanted' <<< "$existing" >/dev/null; then
+                continue
+              fi
+              # Only a failed upload's empty placeholder can be replaced automatically.
+              jq -e '.state == "starter" and .size == 0' <<< "$existing" >/dev/null
+              asset_id=$(jq -er '.id' <<< "$existing")
+              gh api --method DELETE "$repo/releases/assets/$asset_id" --silent
+            fi
+            curl --fail-with-body --silent --show-error \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Content-Type: application/octet-stream" \
+              --data-binary "@$file" "$upload_url?name=$file" >/dev/null
+          done
+          actual=$(gh api "$assets_path" | jq -c 'map({name, digest, state}) | sort_by(.name)')
+          test "$actual" = "$expected"
+          verify_ref
+          gh api --method PATCH "$release_path" -F draft=false -f make_latest=true --silent
