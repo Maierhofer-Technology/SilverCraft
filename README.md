@@ -8,7 +8,7 @@ SilverCraft is a private Rust and egui workbench for preserving film from older 
 
 ## Run locally
 
-Install Rust with Cargo, rustfmt, and Clippy. CI pins its compiler in the setup action. Linux development packages are listed in the CI guide. The initial prototype uses all three driver crates from this checkout.
+Install Rust with Cargo, rustfmt, and Clippy. CI pins its compiler in the setup action. Linux development packages are listed in the CI guide. The initial prototype uses all three driver crates from this checkout. On Linux the window runs under X11 or XWayland.
 
 ```sh
 cargo run --locked
@@ -16,7 +16,9 @@ cargo run --locked -- list-devices
 cargo run --locked -- export-replay sample.tif
 ```
 
-The TIFF contains an uncorrected synthetic frame. The desktop preview can display an inversion without altering the exported samples. A LightCraft 0.13.0 smoke test imported the TIFF, changed exposure, and exported a 384 × 256 image. Tests with actual film and another negative converter are tracked in M1.
+For a separately acquired, tightly packed 16-bit RGB plane, the bench CLI also accepts `silvercraft export-rgb16le <width> <height> <input.raw> <new.tif>`. The resulting TIFF records its external origin. See the [frame contract](docs/architecture.md).
+
+The replay TIFF contains an uncorrected synthetic frame. The desktop preview can display an inversion without altering the exported samples. A LightCraft 0.13.0 smoke test imported the TIFF, changed exposure, and exported a 384 × 256 image. Tests with actual film and another negative converter are tracked in M1.
 
 ## Native MCP
 

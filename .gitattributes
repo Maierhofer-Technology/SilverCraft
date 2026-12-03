@@ -1,0 +1,2 @@
+# The generated report preserves whitespace in upstream license texts.
+packaging/third-party-notices.txt text eol=lf -whitespace

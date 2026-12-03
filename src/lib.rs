@@ -1,5 +1,9 @@
 //! Scanner discovery and lossless exports shared by the desktop, CLI, and MCP.
-use std::{io, path::Path};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    path::Path,
+};
 
 use scanner_interface::{RawFrame, list_usb_devices};
 use serde::Serialize;
@@ -13,6 +17,13 @@ use tiff::{
 pub mod mcp;
 
 pub const REPLAY_DESCRIPTION: &str = "SilverCraft synthetic negative fixture. Source: software replay. Samples: uncorrected 16-bit RGB, interleaved, top-down. No scanner, exposure, profile, or optical resolution is implied.";
+const EXTERNAL_DESCRIPTION: &str = "Externally supplied RGB16LE plane, interleaved, top-down. Scanner and prior processing are unknown. SilverCraft preserved the supplied sample values.";
+const MAX_PLANE_BYTES: u64 = 1 << 30;
+
+enum FrameOrigin {
+    SyntheticReplay,
+    ExternalRgb16Le,
+}
 
 #[derive(Debug, Serialize)]
 pub struct ScannerCandidate {
@@ -48,6 +59,8 @@ pub fn scanner_candidates() -> io::Result<Vec<ScannerCandidate>> {
 #[derive(Debug, Serialize)]
 pub struct ExportReport {
     pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<&'static str>,
     pub width: u32,
     pub height: u32,
     pub bits_per_channel: u8,
@@ -55,12 +68,89 @@ pub struct ExportReport {
 }
 
 pub fn export_replay(path: &Path) -> io::Result<ExportReport> {
-    export_replay_frame(&scanner_interface::replay_frame(), path)
+    write_verified_tiff(
+        &scanner_interface::replay_frame(),
+        path,
+        FrameOrigin::SyntheticReplay,
+    )
 }
 
-/// Save the selected software replay exactly as acquired. Persist only after the
-/// dimensions, provenance tag, and every decoded sample have been checked.
-pub fn export_replay_frame(frame: &RawFrame, path: &Path) -> io::Result<ExportReport> {
+/// Preserve one externally obtained top-down plane of packed little-endian RGB16.
+pub fn export_rgb16le(
+    width: u32,
+    height: u32,
+    input: &Path,
+    output: &Path,
+) -> io::Result<ExportReport> {
+    let size = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(6))
+        .filter(|&bytes| bytes > 0 && bytes <= MAX_PLANE_BYTES)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Dimensions must describe a nonempty RGB16 plane of at most 1 GiB.",
+            )
+        })?;
+    // Check special files before opening them, since opening a FIFO can block.
+    if !fs::metadata(input)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose a regular file containing the RGB16LE plane.",
+        ));
+    }
+    let mut file = File::open(input)?;
+    let actual = file.metadata()?.len();
+    if actual != size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Expected {size} bytes for {width} x {height} RGB16LE, found {actual}."),
+        ));
+    }
+
+    // Convert in fixed-size chunks so the only full-plane allocation is RawFrame's.
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact((size / 2) as usize)
+        .map_err(io::Error::other)?;
+    let mut buffer = [0_u8; 32 * 1024];
+    let mut remaining = size as usize;
+    while remaining > 0 {
+        let length = remaining.min(buffer.len());
+        file.read_exact(&mut buffer[..length])?;
+        samples.extend(
+            buffer[..length]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes),
+        );
+        remaining -= length;
+    }
+    if file.read(&mut buffer[..1])? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Input grew while the RGB16LE plane was being read.",
+        ));
+    }
+    let frame = RawFrame::new(width, height, samples)?;
+    write_verified_tiff(&frame, output, FrameOrigin::ExternalRgb16Le)
+}
+
+fn write_verified_tiff(
+    frame: &RawFrame,
+    path: &Path,
+    origin: FrameOrigin,
+) -> io::Result<ExportReport> {
+    let (source, description, provenance) = match origin {
+        FrameOrigin::SyntheticReplay => ("synthetic-replay", REPLAY_DESCRIPTION, None),
+        FrameOrigin::ExternalRgb16Le => (
+            "external-rgb16le",
+            EXTERNAL_DESCRIPTION,
+            Some(EXTERNAL_DESCRIPTION),
+        ),
+    };
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -82,7 +172,7 @@ pub fn export_replay_frame(frame: &RawFrame, path: &Path) -> io::Result<ExportRe
             .new_image::<colortype::RGB16>(frame.width(), frame.height())
             .map_err(io::Error::other)?;
         let tags = image.encoder();
-        tags.write_tag(Tag::ImageDescription, REPLAY_DESCRIPTION)
+        tags.write_tag(Tag::ImageDescription, description)
             .map_err(io::Error::other)?;
         tags.write_tag(
             Tag::Software,
@@ -92,7 +182,7 @@ pub fn export_replay_frame(frame: &RawFrame, path: &Path) -> io::Result<ExportRe
         tags.write_tag(Tag::Orientation, 1_u16)
             .map_err(io::Error::other)?;
         // TIFF encoders may assign a default resolution. Unitless 1:1 explicitly
-        // describes square pixels without assigning an optical DPI to the fixture.
+        // describes square pixels without assigning an optical DPI to the input.
         tags.write_tag(Tag::ResolutionUnit, 1_u16)
             .map_err(io::Error::other)?;
         image
@@ -109,12 +199,12 @@ pub fn export_replay_frame(frame: &RawFrame, path: &Path) -> io::Result<ExportRe
     };
     let dimensions = decoder.dimensions().map_err(io::Error::other)?;
     let color = decoder.colortype().map_err(io::Error::other)?;
-    let description = decoder
+    let stored_description = decoder
         .get_tag_ascii_string(Tag::ImageDescription)
         .map_err(io::Error::other)?;
     if dimensions != (frame.width(), frame.height())
         || color != ColorType::RGB(16)
-        || description != REPLAY_DESCRIPTION
+        || stored_description != description
     {
         return Err(mismatch());
     }
@@ -135,7 +225,8 @@ pub fn export_replay_frame(frame: &RawFrame, path: &Path) -> io::Result<ExportRe
     drop(decoder);
     file.persist_noclobber(path).map_err(|error| error.error)?;
     Ok(ExportReport {
-        source: "synthetic-replay",
+        source,
+        provenance,
         width: frame.width(),
         height: frame.height(),
         bits_per_channel: 16,
@@ -153,7 +244,7 @@ mod tests {
         let path = dir.path().join("negative.tif");
         let pixels = vec![0, 1, 255, 256, 511, u16::MAX];
         let frame = RawFrame::new(2, 1, pixels.clone()).unwrap();
-        let report = export_replay_frame(&frame, &path).unwrap();
+        let report = write_verified_tiff(&frame, &path, FrameOrigin::SyntheticReplay).unwrap();
         assert_eq!(report.verified_rgb_samples, 6);
         let mut decoder = Decoder::new(std::fs::File::open(&path).unwrap()).unwrap();
         assert_eq!(

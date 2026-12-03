@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, TextureHandle, Ui, pos2, vec2,
 };
 use scanner_interface::{RawFrame, replay_frame};
-use silvercraft::{ScannerCandidate, export_replay_frame, scanner_candidates};
+use silvercraft::{ScannerCandidate, export_replay, scanner_candidates};
 
 const ORANGE: Color32 = Color32::from_rgb(248, 151, 77);
 const PANEL: Color32 = Color32::from_rgb(39, 42, 45);
@@ -99,7 +99,7 @@ impl Workspace {
             .set_file_name("synthetic-negative.tif")
             .save_file();
         if let Some(path) = path {
-            self.status = match export_replay_frame(&self.frame, &path) {
+            self.status = match export_replay(&path) {
                 Ok(_) => format!("Verified TIFF saved to {}", path.display()),
                 Err(error) => format!("Export failed: {error}"),
             };

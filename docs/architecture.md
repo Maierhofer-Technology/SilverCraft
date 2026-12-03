@@ -16,6 +16,8 @@ A frame is top-down, interleaved unsigned RGB16 in host memory. The replay has 3
 
 A physical backend must establish the scanner's wire layout, transfer function, gain, exposure, transport direction, and any automatic calibration before the file can be described as raw. Record which settings are unknown. Carry additional channels and calibrated color information explicitly. Do not assign arbitrary DPI, a camera profile, or color space to a scanner. The first handoff is an uncorrected 16-bit TIFF. Linear DNG is a later interoperability experiment with a calibrated device and independent readers.
 
+For bench comparisons, `silvercraft export-rgb16le 3600 2400 input.raw capture.tif` accepts an externally obtained 3600 × 2400 plane. Supply unsigned little-endian 16-bit R, G, B samples from top left in row order, tightly packed with no header, row padding, or trailer. The input must be a regular file of exactly `width × height × 6` bytes, up to 1 GiB. The TIFF description and JSON report identify the external source and its unknown scanner and processing history. The writer compares every decoded sample before creating the destination.
+
 ## Change a device crate
 
 The main repository includes each crate as a Git subtree, with ordinary Cargo path dependencies. Contributors can build a single checkout, including CI on pull requests. The two device repositories use a sibling checkout named `scanner-interface` for standalone work. Each crate has its own Cargo.lock.

@@ -1,5 +1,7 @@
 # Builds and reviews
 
+The maintainer selected standard GitHub-hosted runners for the private prototype. The lab enrollment instructions below are for a later change.
+
 ## What runs
 
 **CI** runs on pushes to `main`, pull requests, and manual dispatch. The **Rust checks** job runs formatting, Clippy with warnings as errors, and tests for the application and all three independent driver workspaces on Ubuntu x86-64. The app repository includes the driver sources and their lockfiles, so a clean checkout can run the complete replay suite with the read-only, repository-scoped GitHub token. Dependency downloads require internet access.
@@ -12,11 +14,11 @@
 | Windows | `windows-2025` | `windows-11-arm` |
 | Linux | `ubuntu-24.04` | `ubuntu-24.04-arm` |
 
-During private development, hosted minutes draw from the organization's included allowance and can incur charges after it is exhausted. Check the Actions budget before dispatching the six-platform matrix. GitHub lists the current machine sizes and billing rules. [Hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+During private development, standard runners draw from the organization's included compute allowance. The organization had a zero-dollar Actions overage budget with a hard stop when the prototype was set up. A job may stop at the limit. Check the current budget before dispatching the matrix. [Hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) · [Plan allowances](https://docs.github.com/en/billing/reference/product-usage-included)
 
 ## PC2021 and mac-mini-m4
 
-At bootstrap GitHub reported zero available repository runners. TerraCraft's PC2021 build environment runs under Linux x86-64 in WSL2/Docker. Its existing registration is for GitLab. The Mac mini has built software with Apple's tools. SilverCraft can use PC2021 for native Linux x86-64 artifacts and mac-mini-m4 for macOS ARM64 once they are registered with GitHub.
+At bootstrap GitHub reported zero available repository runners. TerraCraft's PC2021 build environment runs under Linux x86-64 in WSL2/Docker. Its existing registration is for GitLab. Both machines were reachable by SSH. PC2021's dedicated WSL service account requires its own access. The Mac mini's existing login is a personal administrator account, so a separate standard build account or prepared VM is needed there. SilverCraft can use PC2021 for native Linux x86-64 artifacts and mac-mini-m4 for macOS ARM64 once they are registered with GitHub.
 
 | Machine | Required GitHub Actions labels | Build prerequisites |
 | --- | --- | --- |
@@ -27,12 +29,32 @@ Use **Settings → Actions → Runners** to confirm both runners are online and 
 
 Scope each persistent runner to trusted private repositories. Workflow conditions and labels select machines. GitHub runner access settings control who can use them. Before opening SilverCraft to public contributions, remove its access to persistent lab runners. [Runner setup](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [Runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
+### Register a machine
+
+Sign in to a dedicated standard build account or isolated VM with the prerequisites listed above. Open **New self-hosted runner** in SilverCraft's repository settings and select **Linux / x64** on PC2021 or **macOS / ARM64** on the Mac mini. Use GitHub's displayed download, checksum, and extraction commands in a new directory owned by the build account. GitHub supplies a short-lived registration token. In that directory, run the following in Bash and enter the token at the hidden prompt. [SilverCraft runner settings](https://github.com/Maierhofer-Technology/SilverCraft/settings/actions/runners/new)
+
+```bash
+case "$(uname -sm)" in
+  "Linux x86_64") machine_label=PC2021 ;;
+  "Darwin arm64") machine_label=mac-mini-m4 ;;
+  *) echo "Unexpected runner platform" >&2; exit 1 ;;
+esac
+read -rsp 'Repository registration token: ' registration_token && echo
+./config.sh --unattended --url https://github.com/Maierhofer-Technology/SilverCraft \
+  --token "$registration_token" --name "silvercraft-$machine_label" \
+  --labels "$machine_label" --work _work
+unset registration_token
+./run.sh
+```
+
+Confirm the runner is **Idle** in the repository settings. For persistent operation, stop the foreground process and install its service under the same standard account. On a systemd Linux host the administrator can install and start that service. On macOS follow the user LaunchAgent steps from the runner directory. [GitHub runner service instructions](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/configure-the-application)
+
 ## Code review
 
-The repository configures US English CodeRabbit reviews for ready pull requests. The organization owner can enable the GitHub App for selected repositories and verify that it comments on a pull request. CodeRabbit offers free hosted reviews for public repositories under its open-source plan. For a private repository, check the organization's plan and billing settings before enabling automatic reviews. [GitHub App](https://github.com/apps/coderabbitai) · [CodeRabbit pricing and open-source eligibility](https://www.coderabbit.ai/pricing)
+CodeRabbit is deferred until the public preview at the maintainer's request. The US English review configuration is ready. At publication, install the GitHub App for the selected repositories and verify its first pull request review. CodeRabbit offers free hosted reviews for public repositories under its open-source plan. [GitHub App](https://github.com/apps/coderabbitai) · [CodeRabbit pricing and open-source eligibility](https://www.coderabbit.ai/pricing)
 
 When repository rules are available, configure the default branch to require **Rust checks** and resolved review conversations. The maintainer makes the merge decision. Dependabot groups compatible Cargo updates monthly and separately checks action revisions. Each ecosystem can open one update pull request at a time.
 
 ## Funding
 
-SilverCraft's GitHub funding file points to the maintainer's confirmed Ko-fi account, `maierhofertechnology`. To display the **Sponsor** button, enable **Settings → General → Sponsorships** and verify its destination. [Support SilverCraft on Ko-fi](https://ko-fi.com/maierhofertechnology) · [GitHub sponsorship configuration](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/displaying-a-sponsor-button-in-your-repository)
+SilverCraft's GitHub funding file points to the maintainer's confirmed Ko-fi account, `maierhofertechnology`. GitHub's repository funding API returned the same destination after the first push. The repository's **Settings → General → Sponsorships** controls the **Sponsor** button. [Support SilverCraft on Ko-fi](https://ko-fi.com/maierhofertechnology) · [GitHub sponsorship configuration](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/displaying-a-sponsor-button-in-your-repository)

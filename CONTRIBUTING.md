@@ -31,3 +31,15 @@ Each directory under `drivers/` is a separate Cargo workspace. Repeat the three 
 4. **Merge and record.** The maintainer reviews the diff and the evidence, then merges. Link hardware results and follow-up issues to the milestone. If the change spans a driver and the app, merge the driver first and reference its exact commit from the app.
 
 Write issues, comments, code, and documentation in US English. Keep test results reproducible for someone who owns a different machine. Build controls, runner setup, and the CodeRabbit integration are documented in the CI guide. [CI guide](docs/ci.md)
+
+## Run one issue through the local AI workflow
+
+Pick an open milestone issue. The following example prepares a work item, starts a local coding agent, and requests an independent review of its changes. It uses your existing GitHub and Codex sign-ins. To use the desktop agent, paste the generated brief into a chat for the topic branch. Agents get one issue per run. A hardware issue can yield a documented bench experiment until measured data are available.
+
+```sh
+git switch -c work/issue-3
+python3 tools/issue-brief.py 3 > /tmp/silvercraft-issue-3.txt && codex exec --sandbox workspace-write - < /tmp/silvercraft-issue-3.txt
+codex review --uncommitted
+```
+
+Review the diff and run the checks above. Commit and push the topic branch, then open a draft PR using the repository template. Link the original issue with its acceptance evidence. The maintainer reviews the result before merge. For physical observations, perform the experiment outside the agent run and share the sanitized result. GitHub hosts the task queue and checks. The local coding agent uses the account and limits under which you start it.

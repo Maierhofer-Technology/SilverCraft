@@ -24,19 +24,25 @@ runs:
         trap 'rm -rf -- "$fixture_dir"' EXIT
         "$bin_dir/$executable" export-replay "$fixture_dir/negative.tif"
         test -s "$fixture_dir/negative.tif"
-        mkdir -p target/dist
+        artifact_dir="target/artifacts/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$NATIVE_TARGET"
+        mkdir -p "$artifact_dir"
         case "$RUNNER_OS" in
-          Windows) cp "$bin_dir/$executable" target/dist/ ;;
+          Windows)
+            cp "$bin_dir/$executable" LICENSE packaging/third-party-notices.txt "$artifact_dir/"
+            ;;
           macOS)
             bash packaging/macos-bundle.sh "$bin_dir/$executable" "$fixture_dir/SilverCraft.app"
             codesign --verify --deep --strict "$fixture_dir/SilverCraft.app"
-            ditto -c -k --keepParent "$fixture_dir/SilverCraft.app" "target/dist/silvercraft-$NATIVE_TARGET.zip"
+            ditto -c -k --keepParent "$fixture_dir/SilverCraft.app" "$artifact_dir/silvercraft-$NATIVE_TARGET.zip"
             ;;
-          Linux) tar -czf "target/dist/silvercraft-$NATIVE_TARGET.tar.gz" -C "$bin_dir" "$executable" ;;
+          Linux)
+            cp LICENSE packaging/third-party-notices.txt "$fixture_dir/"
+            tar -czf "$artifact_dir/silvercraft-$NATIVE_TARGET.tar.gz" -C "$bin_dir" "$executable" -C "$fixture_dir" LICENSE third-party-notices.txt
+            ;;
         esac
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: silvercraft-${{ inputs.target }}
-        path: target/dist/
+        path: target/artifacts/${{ github.run_id }}/${{ github.run_attempt }}/${{ inputs.target }}/
         retention-days: 7
         if-no-files-found: error

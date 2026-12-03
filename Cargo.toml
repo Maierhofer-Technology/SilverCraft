@@ -8,10 +8,10 @@ license = "Apache-2.0"
 description = "A native workspace for preserving film scanner captures"
 
 [dependencies]
-eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "x11"] }
 epson-v850 = { path = "drivers/epson-v850" }
 reflecta-rps10m = { path = "drivers/reflecta-rps10m" }
-rfd = "0.17"
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 rmcp = { version = "3", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }
 scanner-interface = { path = "drivers/scanner-interface" }
 serde = { version = "1", features = ["derive"] }

@@ -19,6 +19,7 @@ contents="$work/SilverCraft.app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources" "$work/AppIcon.iconset"
 cp "$binary" "$contents/MacOS/silvercraft"
 cp "$root/LICENSE" "$contents/Resources/LICENSE"
+cp "$root/packaging/third-party-notices.txt" "$contents/Resources/THIRD_PARTY_NOTICES.txt"
 for size in 16 32 128 256 512; do
     for scale in 1 2; do
         suffix=''
