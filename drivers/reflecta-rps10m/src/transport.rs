@@ -82,7 +82,16 @@ pub struct IdentifiedScanner {
 impl Scanner {
     pub fn open_unique() -> io::Result<Self> {
         Ok(Self {
-            session: open_scanner()?,
+            session: open_scanner(None)?,
+        })
+    }
+
+    /// Reopen a discovery entry on the same host bus and address.
+    /// The caller still has to identify the scanner before using its capabilities.
+    pub fn open_at(location: &str) -> io::Result<Self> {
+        validate_usb_location(location)?;
+        Ok(Self {
+            session: open_scanner(Some(location))?,
         })
     }
 
@@ -135,6 +144,10 @@ impl IdentifiedScanner {
         inquiry::decode_vendor_prefix_0302(&self.prefix.packet)
             .expect("validated immutable vendor prefix")
     }
+    pub fn supports_measured_profile(&self) -> bool {
+        matches_scan_identity(&self.identity())
+    }
+
     pub fn release(self) -> io::Result<()> {
         self.session.release()
     }
@@ -243,24 +256,58 @@ fn bulk_capacity(logical: usize, packet_size: usize) -> io::Result<usize> {
     Ok(logical.next_multiple_of(packet_size))
 }
 
-fn open_scanner() -> io::Result<Session> {
-    let mut candidates = nusb::list_devices()
-        .wait()
-        .map_err(io::Error::other)?
-        .filter(|d| {
-            (d.vendor_id(), d.product_id()) == crate::USB_ID && d.device_version() == 0x0302
-        });
-    let info = candidates.next().ok_or_else(|| {
+/// A location from discovery consists of an opaque host bus ID and a decimal USB address.
+pub fn validate_usb_location(location: &str) -> io::Result<()> {
+    let valid = location.rsplit_once(':').is_some_and(|(bus, address)| {
+        !bus.is_empty()
+            && !address.is_empty()
+            && address.bytes().all(|b| b.is_ascii_digit())
+            && address.parse::<u8>().is_ok()
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Use a USB location from list-devices (bus:address).",
+        ))
+    }
+}
+
+fn select_device<T>(
+    devices: impl Iterator<Item = (String, T)>,
+    location: Option<&str>,
+) -> io::Result<T> {
+    let mut candidates =
+        devices.filter(|(address, _)| location.is_none_or(|selected| selected == address.as_str()));
+    let (_, info) = candidates.next().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "No scanner with the measured USB IDs and revision",
+            match location {
+                Some(_) => {
+                    "No matching scanner at the requested USB location. Refresh the device list."
+                }
+                None => "No scanner with the measured USB IDs and revision.",
+            },
         )
     })?;
     if candidates.next().is_some() {
         return Err(io::Error::other(
-            "Multiple matching scanners. Connect only the unit under test.",
+            "Multiple matching scanners. Select the intended USB location.",
         ));
     }
+    Ok(info)
+}
+
+fn open_scanner(location: Option<&str>) -> io::Result<Session> {
+    let devices = nusb::list_devices()
+        .wait()
+        .map_err(io::Error::other)?
+        .filter(|d| {
+            (d.vendor_id(), d.product_id()) == crate::USB_ID && d.device_version() == 0x0302
+        })
+        .map(|d| (format!("{}:{}", d.bus_id(), d.device_address()), d));
+    let info = select_device(devices, location)?;
     let device = info.open().wait().map_err(io::Error::other)?;
     // A cold-started macOS USB device can still be in the Address state. Check
     // its complete, unique advertised layout before selecting configuration 1.
@@ -297,6 +344,41 @@ fn open_scanner() -> io::Result<Session> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_is_exact_and_never_falls_back_to_another_scanner() {
+        let inventory = || [("bus:7".to_owned(), 7), ("bus:12".to_owned(), 12)].into_iter();
+        assert_eq!(select_device(inventory(), Some("bus:12")).unwrap(), 12);
+        assert!(select_device(inventory(), None).is_err());
+        assert_eq!(select_device(inventory().take(1), None).unwrap(), 7);
+        assert_eq!(
+            select_device(inventory().take(1), Some("bus:12"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(
+            select_device(
+                [("bus:7".to_owned(), 1), ("bus:7".to_owned(), 2)].into_iter(),
+                Some("bus:7")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn location_validation_preserves_opaque_host_bus_ids() {
+        for location in ["001:7", "controller:port:42", "USBROOT(0):1"] {
+            assert!(validate_usb_location(location).is_ok(), "{location}");
+        }
+        for location in ["", "USB bridge", ":3", "bus:", "bus:-1", "bus:256"] {
+            assert_eq!(
+                validate_usb_location(location).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{location}"
+            );
+        }
+    }
 
     #[test]
     fn rounds_only_host_capacity_and_bounds_each_bulk_read() {
