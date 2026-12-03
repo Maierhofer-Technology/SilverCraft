@@ -4,7 +4,7 @@ SilverCraft is a private Rust and egui workbench for preserving film from older 
 
 SilverCraft 0.1.0 scans the current film gate on the bench-tested reflecta RPS 10M at 1250 ppi. In **Capture**, choose **Scan frame…** to save an uncorrected 16-bit RGB TIFF. The **Position & focus** workspace offers whole-frame transport, fine positioning, and manual focus. Check the gate between steps, especially near a strip end. **Open TIFFs…** opens multiple captures. Select a frame by name and choose **Inspect → Positive proof** to preview a negative as a positive. **Export** saves the archival TIFF with its original samples.
 
-[Earlier workbench prototype with a synthetic frame](docs/media/scan-workspace.png) · [Current desktop design](DESIGN.md)
+![The offline Capture workspace with the floating ribbon, Ko-fi and New issue actions, and a synthetic film frame](docs/media/scan-workspace.png)
 
 ## Run locally
 
