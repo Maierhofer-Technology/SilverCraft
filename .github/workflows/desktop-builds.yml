@@ -153,13 +153,14 @@ jobs:
             notes="$RUNNER_TEMP/silvercraft-release-notes.md"
             cat "docs/releases/$tag.md" > "$notes"
             printf '\n%s\n' "$marker" >> "$notes"
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --target "$GITHUB_SHA" --title "SilverCraft $tag" --notes-file "$notes"
-            matching=$(releases_for_tag)
+            # The create response includes the draft ID before the releases list is updated.
+            matching=$(gh api --method POST "$repo/releases" \
+              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="SilverCraft $tag" \
+              -F draft=true -F "body=@$notes" --jq '[.]')
           fi
-          if ! jq -e --arg marker "$marker" '
-            length == 1 and (.[0] | .draft and .author.login == "github-actions[bot]" and
-            (.body | contains($marker)))
+          if ! jq -e --arg marker "$marker" --arg tag "$tag" --arg sha "$GITHUB_SHA" '
+            length == 1 and (.[0] | .draft == true and .author.login == "github-actions[bot]" and
+            .tag_name == $tag and .target_commitish == $sha and (.body | contains($marker)))
           ' <<< "$matching" >/dev/null; then
             echo "The existing release for $tag is outside this workflow run's draft." >&2
             exit 1
