@@ -36,6 +36,6 @@ The four Craft repositories use different documentation paths. SilverCraft keeps
 | LightCraft | Grid, detail, filmstrip, and image zoom are documented as distinct interactions | [docs/ui-parity.md](https://github.com/storytold/lightcraft/blob/41bba7b486dd5064bebdbe82f229f0de81d61872/docs/ui-parity.md) |
 | PhotoCraft | Shared visual tokens, text contrast, and handling labels in narrow panels | [docs/ui-design.md](https://github.com/storytold/photocraft/blob/2de7eb5779839b83bd7aace63d9e8033313d8015/docs/ui-design.md) |
 
-Keep **☕ Donate** and **New issue** independently accessible in the top bar. Donate opens Ko-fi. New issue opens the project’s issue template chooser. The scanner manager shows installed and available model-specific driver packages and searches model names, aliases, and USB IDs. **Description** links to the driver's README. The update dialog shows the available app version before downloading the installer.
+Keep **☕ Donate**, **New issue**, and **Updates** accessible in the top bar. Donate opens Ko-fi. New issue opens the project’s issue template chooser. Updates sits between New issue and Settings and opens the app updater. The scanner manager shows installed and available model-specific driver packages and searches model names, aliases, and USB IDs. **Description** links to the driver's README. The update dialog shows the available app version before downloading the installer.
 
 Use synthetic fixtures for shared screenshots and design reviews. Keep scanner-owner photographs and traces private.

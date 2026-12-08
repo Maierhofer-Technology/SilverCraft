@@ -65,7 +65,9 @@ Confirm the runner is **Idle** in the repository settings. For persistent operat
 
 ## Code review
 
-The repository configuration enables US English CodeRabbit reviews on ready pull requests. The organization installs the GitHub App with access to the SilverCraft repository. Verify a completed review on the pull request's current head commit before merging. Look for CodeRabbit's submitted review or its check marked **Finished**. A skipped or rate-limited review can still create a check run. CodeRabbit offers free hosted reviews for public repositories under its open-source plan. [GitHub App](https://github.com/apps/coderabbitai) · [CodeRabbit pricing and open-source eligibility](https://www.coderabbit.ai/pricing)
+The repository configuration enables US English CodeRabbit reviews on draft and ready pull requests. The organization installs the GitHub App with access to the SilverCraft repository. Verify a completed review on the pull request's current head commit before merging. Look for CodeRabbit's submitted review or its check marked **Finished**. A skipped or rate-limited review can still create a check run. CodeRabbit offers free hosted reviews for public repositories under its open-source plan. [GitHub App](https://github.com/apps/coderabbitai) · [CodeRabbit pricing and open-source eligibility](https://www.coderabbit.ai/pricing)
+
+Use the **Fix comments** action to let CodeRabbit address review findings on a pull request. `@coderabbitai fix comments stacked pr` requests a separate follow-up pull request where the repository's plan supports it. Review the resulting changes and CI before merging. Unattended Triage repair uses Coding Agent access and agent credits. [Fix comments](https://docs.coderabbit.ai/finishing-touches/autofix) · [Coding Agent billing](https://docs.coderabbit.ai/code/access-and-billing#free-turns)
 
 When repository rules are available, configure the default branch to require **Rust checks** and resolved review conversations. The maintainer makes the merge decision. Dependabot groups compatible Cargo updates monthly and separately checks action revisions. Each ecosystem can open one update pull request at a time.
 

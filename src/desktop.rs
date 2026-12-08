@@ -1107,7 +1107,7 @@ impl SilverCraft {
                         }
                     });
                     if !compact {
-                        let room = (ui.available_width() - 218.0).max(0.0);
+                        let room = (ui.available_width() - 270.0).max(0.0);
                         ui.allocate_ui_with_layout(
                             vec2(room, 28.0), egui::Layout::left_to_right(egui::Align::Center),
                             |ui| self.scanner_tabs(ui),
@@ -1118,6 +1118,16 @@ impl SilverCraft {
                             .color(Color32::from_rgb(186, 191, 202)));
                         if ribbon::icon_button(ui, Icon::Settings, "Settings", false).clicked() {
                             self.settings.open();
+                        }
+                        let update_available = self.packages.has_app_update();
+                        if ui.add(
+                            egui::Button::new(RichText::new("Updates").size(11.5))
+                                .fill(Color32::from_rgb(65, 50, 42))
+                                .selected(update_available)
+                                .corner_radius(12)
+                                .min_size(vec2(0.0, 25.0)),
+                        ).on_hover_text(if update_available { "Update available" } else { "Check for SilverCraft updates" }).clicked() {
+                            self.packages.open_updates(ui.ctx());
                         }
                         for (label, url, tooltip) in [
                             ("New issue", "https://github.com/Maierhofer-Technology/SilverCraft/issues/new/choose", "Open the SilverCraft issue form in your browser"),
