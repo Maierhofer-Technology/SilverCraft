@@ -1,7 +1,17 @@
-//! Passive discovery for the Epson Perfection V800/V850/GT-X980 family.
+//! Passive discovery and offline scan planning for the Epson Perfection V850 Pro.
 #![forbid(unsafe_code)]
 
+mod planning;
+
 use scanner_interface::UsbDevice;
+
+pub use planning::{
+    BedRect, CaptureAvailability, FilmMount, FilmPolarity, PixelRect, PlanError, ScanChannels,
+    ScanPlan, ScanRequest, ScanSource,
+};
+
+/// Version of the Epson worker's command-line interface.
+pub const WORKER_PROTOCOL: u32 = 1;
 
 /// Matches the shared V800/V850 USB identifiers. Product names vary by region.
 /// A match does not establish a particular model or its capture capability.

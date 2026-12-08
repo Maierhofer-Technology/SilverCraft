@@ -10,16 +10,64 @@ use std::{
 };
 
 const APP_REPO: &str = "Maierhofer-Technology/SilverCraft";
-const DRIVER_REPO: &str = "Maierhofer-Technology/reflecta-rps10m";
 const LIMIT: u64 = 16 * 1024 * 1024;
 const APP_LIMIT: u64 = 128 * 1024 * 1024;
-const DRIVER: &str = "silvercraft-reflecta-rps10m";
 
-pub const MODEL: &str = "reflecta RPS 10M";
-pub const ALIASES: &str = "reflecta rps 10m pacific image primefilm xas 05e3 0144";
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Driver {
+    ReflectaRps10m,
+    EpsonV850,
+}
+
+impl Driver {
+    pub const ALL: [Self; 2] = [Self::ReflectaRps10m, Self::EpsonV850];
+
+    pub fn model(self) -> &'static str {
+        match self {
+            Self::ReflectaRps10m => "reflecta RPS 10M",
+            Self::EpsonV850 => "Epson Perfection V850 Pro",
+        }
+    }
+
+    pub fn usb_id(self) -> &'static str {
+        match self {
+            Self::ReflectaRps10m => "05e3:0144",
+            Self::EpsonV850 => "04b8:0151",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::ReflectaRps10m => "reflecta-rps10m",
+            Self::EpsonV850 => "epson-v850",
+        }
+    }
+
+    fn protocol(self) -> u32 {
+        match self {
+            Self::ReflectaRps10m => reflecta_rps10m::worker::PROTOCOL,
+            Self::EpsonV850 => epson_v850::WORKER_PROTOCOL,
+        }
+    }
+
+    fn repo(self) -> String {
+        format!("Maierhofer-Technology/{}", self.id())
+    }
+
+    pub fn matches_query(self, query: &str) -> bool {
+        let aliases = match self {
+            Self::ReflectaRps10m => "reflecta rps 10m pacific image primefilm xas 05e3 0144",
+            Self::EpsonV850 => "epson perfection v850 pro v800 gtx980 04b8 0151",
+        };
+        matches_query(aliases, query)
+    }
+}
 
 #[derive(Clone, Debug)]
-pub struct Store(PathBuf);
+pub struct Store {
+    folder: PathBuf,
+    driver: Driver,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Package {
@@ -31,12 +79,21 @@ pub struct Package {
 #[derive(Clone, Debug)]
 pub struct Installed {
     pub package: Package,
+    pub driver: Driver,
     executable: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EpsonCapabilities {
+    pub offline_planning: bool,
+    pub capture_verified: bool,
+    pub infrared_verified: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Available {
     pub package: Package,
+    driver: Driver,
     url: String,
 }
 
@@ -66,12 +123,15 @@ struct GitHubAsset {
 }
 
 impl Store {
-    pub fn new(folder: &Path) -> Self {
-        Self(folder.join("drivers").join("reflecta-rps10m"))
+    pub fn for_driver(folder: &Path, driver: Driver) -> Self {
+        Self {
+            folder: folder.join("drivers").join(driver.id()),
+            driver,
+        }
     }
 
     pub fn installed(&self) -> io::Result<Option<Installed>> {
-        let input = match File::open(self.0.join("active.json")) {
+        let input = match File::open(self.folder.join("active.json")) {
             Ok(input) => input,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -80,20 +140,30 @@ impl Store {
         let installed = Installed {
             executable: self.worker_path(&package)?,
             package,
+            driver: self.driver,
         };
         installed.verified_executable()?;
         Ok(Some(installed))
     }
 
     pub fn check(&self) -> io::Result<Option<Available>> {
-        Ok(newest(releases(DRIVER_REPO)?, platform()?))
+        Ok(newest(
+            self.driver,
+            releases(&self.driver.repo())?,
+            platform()?,
+        ))
     }
 
     /// Downloads a worker to an immutable version path. Activation is an atomic pointer update.
     pub fn install(&self, available: Available) -> io::Result<Installed> {
-        fs::create_dir_all(&self.0)?;
+        if available.driver != self.driver {
+            return Err(io::Error::other(
+                "The selected package belongs to a different scanner driver.",
+            ));
+        }
+        fs::create_dir_all(&self.folder)?;
         let worker = self.worker_path(&available.package)?;
-        let mut staging = tempfile::NamedTempFile::new_in(&self.0)?;
+        let mut staging = tempfile::NamedTempFile::new_in(&self.folder)?;
         download(&available.url, available.package.size, staging.path())?;
         verify_file(
             staging.path(),
@@ -125,14 +195,15 @@ impl Store {
         }
         let installed = Installed {
             package: available.package,
+            driver: self.driver,
             executable: worker,
         };
         installed.verify_protocol()?;
-        let mut pointer = tempfile::NamedTempFile::new_in(&self.0)?;
+        let mut pointer = tempfile::NamedTempFile::new_in(&self.folder)?;
         serde_json::to_writer(&mut pointer, &installed.package).map_err(io::Error::other)?;
         pointer.as_file_mut().sync_all()?;
         pointer
-            .persist(self.0.join("active.json"))
+            .persist(self.folder.join("active.json"))
             .map_err(|error| error.error)?;
         Ok(installed)
     }
@@ -143,13 +214,14 @@ impl Store {
             return Err(io::Error::other("The driver checksum is invalid."));
         }
         let name = format!(
-            "{DRIVER}-v{version}-p{}-{}-{}{}",
-            reflecta_rps10m::worker::PROTOCOL,
+            "silvercraft-{}-v{version}-p{}-{}-{}{}",
+            self.driver.id(),
+            self.driver.protocol(),
             platform()?,
             &package.sha256[..12],
             extension()
         );
-        Ok(self.0.join(name))
+        Ok(self.folder.join(name))
     }
 }
 
@@ -164,6 +236,24 @@ impl Installed {
         Ok(&self.executable)
     }
 
+    pub fn epson_capabilities(&self) -> io::Result<EpsonCapabilities> {
+        if self.driver != Driver::EpsonV850 {
+            return Err(io::Error::other(
+                "The selected worker is not the Epson driver.",
+            ));
+        }
+        let output = Command::new(self.verified_executable()?)
+            .arg("--capabilities")
+            .stdin(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                "The Epson worker did not report its capabilities.",
+            ));
+        }
+        serde_json::from_slice(&output.stdout).map_err(io::Error::other)
+    }
+
     fn verify_protocol(&self) -> io::Result<()> {
         let executable = self.verified_executable()?;
         let output = Command::new(executable)
@@ -175,7 +265,7 @@ impl Installed {
                 .trim()
                 .parse::<u32>()
                 .ok()
-                != Some(reflecta_rps10m::worker::PROTOCOL)
+                != Some(self.driver.protocol())
         {
             return Err(io::Error::other(
                 "The driver worker did not report a compatible protocol.",
@@ -282,7 +372,7 @@ fn releases(repo: &str) -> io::Result<Vec<GitHubRelease>> {
     serde_json::from_reader(response.reopen()?).map_err(io::Error::other)
 }
 
-pub fn matches_query(query: &str) -> bool {
+fn matches_query(aliases: &str, query: &str) -> bool {
     fn compact(value: &str) -> String {
         value
             .chars()
@@ -290,7 +380,7 @@ pub fn matches_query(query: &str) -> bool {
             .map(|c| c.to_ascii_lowercase())
             .collect()
     }
-    let haystack = compact(ALIASES);
+    let haystack = compact(aliases);
     query
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|term| !term.is_empty())
@@ -314,12 +404,14 @@ pub fn update_available(installed: &Package, available: &Available) -> bool {
     }
 }
 
-fn newest(releases: Vec<GitHubRelease>, target: &str) -> Option<Available> {
-    let ending = format!(
-        "-p{}-{target}{}",
-        reflecta_rps10m::worker::PROTOCOL,
-        extension()
-    );
+fn newest(driver: Driver, releases: Vec<GitHubRelease>, target: &str) -> Option<Available> {
+    let driver_id = driver.id();
+    let protocol = driver.protocol();
+    let extension = if target.ends_with("-pc-windows-msvc") {
+        ".exe"
+    } else {
+        ""
+    };
     let mut newest: Option<(Version, Available)> = None;
     for release in releases
         .into_iter()
@@ -339,7 +431,8 @@ fn newest(releases: Vec<GitHubRelease>, target: &str) -> Option<Available> {
         {
             continue;
         }
-        let filename = format!("{DRIVER}-v{version}{ending}");
+        let filename =
+            format!("silvercraft-{driver_id}-v{version}-p{protocol}-{target}{extension}");
         if let Some(asset) = release.assets.into_iter().find(|asset| {
             asset.name == filename && asset.state == "uploaded" && (1..=LIMIT).contains(&asset.size)
         }) && let Some(sha256) = asset
@@ -353,9 +446,18 @@ fn newest(releases: Vec<GitHubRelease>, target: &str) -> Option<Available> {
                 size: asset.size,
                 sha256: sha256.to_owned(),
             };
-            let url =
-                format!("https://github.com/{DRIVER_REPO}/releases/download/{tag}/{filename}");
-            newest = Some((version, Available { package, url }));
+            let url = format!(
+                "https://github.com/{}/releases/download/{tag}/{filename}",
+                driver.repo()
+            );
+            newest = Some((
+                version,
+                Available {
+                    package,
+                    driver,
+                    url,
+                },
+            ));
         }
     }
     newest.map(|(_, package)| package)
@@ -469,28 +571,42 @@ mod tests {
     #[test]
     fn fuzzy_model_lookup_accepts_separators_aliases_and_partial_names() {
         for query in ["rps10", "ref rps", "PrimeFilm XAs", "05e3:0144", "rps1m"] {
-            assert!(matches_query(query), "{query}");
+            assert!(Driver::ReflectaRps10m.matches_query(query), "{query}");
         }
-        assert!(!matches_query("Epson V850"));
+        for query in ["Epson V850", "GT-X980", "04b8:0151"] {
+            assert!(Driver::EpsonV850.matches_query(query), "{query}");
+            assert!(!Driver::ReflectaRps10m.matches_query(query), "{query}");
+        }
     }
 
     #[test]
     fn selects_only_newest_compatible_hashed_worker() {
         let target = platform().unwrap();
-        let protocol = reflecta_rps10m::worker::PROTOCOL;
+        for driver in Driver::ALL {
+            assert_release_selection(driver, target);
+        }
+    }
+
+    fn assert_release_selection(driver: Driver, target: &str) {
+        let protocol = driver.protocol();
+        let id = driver.id();
         let release =
             |tag: &str, version: &str, digest: bool, protocol, prerelease| GitHubRelease {
                 tag_name: tag.into(),
                 draft: false,
                 prerelease,
                 assets: vec![GitHubAsset {
-                    name: format!("{DRIVER}-v{version}-p{protocol}-{target}{}", extension()),
+                    name: format!(
+                        "silvercraft-{id}-v{version}-p{protocol}-{target}{}",
+                        extension()
+                    ),
                     size: 10,
                     digest: digest.then(|| format!("sha256:{}", "ab".repeat(32))),
                     state: "uploaded".into(),
                 }],
             };
         let best = newest(
+            driver,
             vec![
                 release("v0.1.0", "0.1.0", true, protocol, false),
                 release("v0.1.1", "0.1.1", true, protocol, false),
@@ -507,7 +623,7 @@ mod tests {
         assert_eq!(
             best.url,
             format!(
-                "https://github.com/Maierhofer-Technology/reflecta-rps10m/releases/download/v0.1.1/silvercraft-reflecta-rps10m-v0.1.1-p{protocol}-{target}{}",
+                "https://github.com/Maierhofer-Technology/{id}/releases/download/v0.1.1/silvercraft-{id}-v0.1.1-p{protocol}-{target}{}",
                 extension()
             )
         );
@@ -519,5 +635,42 @@ mod tests {
             &best
         ));
         assert!(!update_available(&best.package, &best));
+    }
+
+    #[test]
+    fn worker_locations_are_separate_and_keep_the_existing_reflecta_path() {
+        let folder = tempfile::tempdir().unwrap();
+        for driver in Driver::ALL {
+            let store = Store::for_driver(folder.path(), driver);
+            let package = Package {
+                version: "0.1.0".into(),
+                size: 10,
+                sha256: "ab".repeat(32),
+            };
+            let id = driver.id();
+            assert_eq!(
+                store.worker_path(&package).unwrap(),
+                folder.path().join("drivers").join(id).join(format!(
+                    "silvercraft-{id}-v0.1.0-p{}-{}-abababababab{}",
+                    driver.protocol(),
+                    platform().unwrap(),
+                    extension(),
+                ))
+            );
+            let wrong_driver = Driver::ALL
+                .into_iter()
+                .find(|other| *other != driver)
+                .unwrap();
+            assert!(
+                store
+                    .install(Available {
+                        package,
+                        driver: wrong_driver,
+                        url: String::new()
+                    })
+                    .is_err()
+            );
+            assert!(!store.folder.exists());
+        }
     }
 }

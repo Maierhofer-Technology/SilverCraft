@@ -1,7 +1,7 @@
 use super::{Operation, SilverCraft, ribbon};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Ui, pos2, vec2};
 use ribbon::Icon;
-use silvercraft::ScannerSelection;
+use silvercraft::{ScannerSelection, driver_packages::Driver};
 
 const ACCENT: Color32 = Color32::from_rgb(157, 73, 24);
 
@@ -196,11 +196,14 @@ impl SilverCraft {
                     }
                     let candidate = tab.candidates.iter().find_map(|device| {
                         let in_use = occupied.contains(&device.location);
+                        let epson = device.usb_id == Driver::EpsonV850.usb_id();
                         let status = if in_use {
                             "Open in another tab"
+                        } else if epson {
+                            "Planning driver…"
                         } else if !device.capture_requires_identification {
                             "Discovery only"
-                        } else if self.packages.installed.is_some() {
+                        } else if self.packages.installed(Driver::ReflectaRps10m).is_some() {
                             "Connect"
                         } else {
                             "Install driver…"
@@ -218,7 +221,7 @@ impl SilverCraft {
                                 ui.add_enabled(
                                     tab.operation.is_none()
                                         && !in_use
-                                        && device.capture_requires_identification,
+                                        && (device.capture_requires_identification || epson),
                                     egui::Button::new(status).min_size(vec2(90.0, 27.0)),
                                 )
                                 .clicked()
@@ -228,7 +231,11 @@ impl SilverCraft {
                         selected.then(|| device.clone())
                     });
                     if let Some(candidate) = candidate {
-                        if let Some(worker) = self.packages.installed.clone() {
+                        if candidate.usb_id == Driver::EpsonV850.usb_id() {
+                            self.packages.open_driver(ui.ctx(), Driver::EpsonV850);
+                        } else if let Some(worker) =
+                            self.packages.installed(Driver::ReflectaRps10m).cloned()
+                        {
                             tab.connecting = Some(candidate.location.clone());
                             tab.start_operation(
                                 ui.ctx(),
@@ -239,7 +246,7 @@ impl SilverCraft {
                                 },
                             );
                         } else {
-                            self.packages.open_drivers(ui.ctx());
+                            self.packages.open_driver(ui.ctx(), Driver::ReflectaRps10m);
                         }
                     }
                 });

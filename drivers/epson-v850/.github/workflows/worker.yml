@@ -1,0 +1,207 @@
+name: Native scanner workers
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the selected version tag after all six worker builds pass.
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+jobs:
+  worker:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15-intel, target: x86_64-apple-darwin}
+          - {runner: macos-15, target: aarch64-apple-darwin}
+          - {runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {runner: windows-11-arm, target: aarch64-pc-windows-msvc}
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: epson-v850
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Maierhofer-Technology/SilverCraft
+          ref: 2ceee59b2336afe92abfc2b777230be2632783c7 # SilverCraft v0.1.2
+          sparse-checkout: drivers/scanner-interface
+          path: silvercraft
+          persist-credentials: false
+      - name: Test and build the worker
+        shell: bash
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          cp -R silvercraft/drivers/scanner-interface scanner-interface
+          rustup toolchain install "1.99.1-$NATIVE_TARGET" --profile minimal --component clippy
+          export RUSTUP_TOOLCHAIN="1.99.1-$NATIVE_TARGET"
+          cd epson-v850
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+          cargo build --locked --release --bin silvercraft-epson-v850
+          suffix=''
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          worker="target/release/silvercraft-epson-v850$suffix"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            codesign --force --sign - "$worker"
+            codesign --verify --strict "$worker"
+          fi
+          version=$("$worker" --version)
+          protocol=$("$worker" --protocol)
+          test "$protocol" = 1
+          capabilities=$("$worker" --capabilities)
+          [[ "$capabilities" == *'"offline_planning":true'* && "$capabilities" == *'"capture_verified":false'* ]]
+          plan=$("$worker" --plan fluid-mount negative 29100 38500 60000 66000 2400 rgb-ir16)
+          [[ "$plan" == *'"width":5670'* && "$plan" == *'"capture_verified":false'* ]]
+          mkdir package
+          cp "$worker" "package/silvercraft-epson-v850-v$version-p$protocol-$NATIVE_TARGET$suffix"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: epson-v850-${{ matrix.target }}
+          path: epson-v850/package/
+          retention-days: 7
+          if-no-files-found: error
+  release:
+    name: Publish verified worker release
+    needs: worker
+    if: inputs.publish_release && github.repository == 'Maierhofer-Technology/epson-v850'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: epson-worker-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate tag and assemble workers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as manifest:
+              print(tomllib.load(manifest)["package"]["version"])
+          PY
+          )
+          if [[ "$GITHUB_REF_TYPE" != tag || "$GITHUB_REF_NAME" != "v$version" ||
+              ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Select the stable tag v$version to publish this worker." >&2
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          targets=(
+            aarch64-apple-darwin x86_64-apple-darwin
+            aarch64-pc-windows-msvc x86_64-pc-windows-msvc
+            aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu
+          )
+          artifacts="$RUNNER_TEMP/epson-artifacts"
+          packages="$RUNNER_TEMP/epson-release"
+          download_args=()
+          for target in "${targets[@]}"; do
+            download_args+=(--name "epson-v850-$target")
+          done
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir "$artifacts" "${download_args[@]}"
+          mkdir -p "$packages"
+          files=()
+          shopt -s nullglob dotglob
+          for target in "${targets[@]}"; do
+            directory="$artifacts/epson-v850-$target"
+            entries=("$directory"/*)
+            suffix=''
+            if [[ "$target" == *-pc-windows-msvc ]]; then suffix=.exe; fi
+            file="silvercraft-epson-v850-v$version-p1-$target$suffix"
+            test "${#entries[@]}" = 1
+            test -s "$directory/$file"
+            cp -- "$directory/$file" "$packages/$file"
+            files+=("$file")
+          done
+          cd "$packages"
+          sha256sum -- "${files[@]}" > SHA256SUMS
+      - name: Publish the verified draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          repo="repos/$GITHUB_REPOSITORY"
+          marker="<!-- epson-worker:$GITHUB_RUN_ID:$GITHUB_SHA -->"
+          verify_ref() {
+            local object sha
+            object=$(gh api "$repo/git/ref/tags/$tag" --jq .object)
+            while [[ "$(jq -r .type <<< "$object")" == tag ]]; do
+              sha=$(jq -er .sha <<< "$object")
+              object=$(gh api "$repo/git/tags/$sha" --jq .object)
+            done
+            jq -e --arg sha "$GITHUB_SHA" '.type == "commit" and .sha == $sha' <<< "$object" >/dev/null
+          }
+          verify_ref
+          matching=$(gh api --paginate --slurp "$repo/releases?per_page=100" |
+            jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)]')
+          if [[ "$(jq length <<< "$matching")" == 0 ]]; then
+            notes=$(printf '%s\n\n%s\n' \
+              'Protocol 1 offline planning worker for the Epson Perfection V850 Pro. Native scanner capture and infrared acquisition remain unverified. SHA256SUMS contains the checksums for all six downloads.' \
+              "$marker")
+            matching=$(gh api --method POST "$repo/releases" --jq '[.]' \
+              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="Epson Perfection V850 Pro $tag" \
+              -F draft=true -f body="$notes")
+          fi
+          if ! jq -e --arg marker "$marker" --arg tag "$tag" --arg sha "$GITHUB_SHA" '
+            length == 1 and (.[0] | .draft == true and .author.login == "github-actions[bot]" and
+            .tag_name == $tag and .target_commitish == $sha and (.body | contains($marker)))
+          ' <<< "$matching" >/dev/null; then
+            echo "The existing release for $tag is outside this workflow run's draft." >&2
+            exit 1
+          fi
+          release_id=$(jq -er '.[0].id' <<< "$matching")
+          release_path="$repo/releases/$release_id"
+          assets_path="$release_path/assets?per_page=100"
+          upload_url="https://uploads.github.com/$release_path/assets"
+          cd "$RUNNER_TEMP/epson-release"
+          files=(silvercraft-epson-v850-v* SHA256SUMS)
+          test "${#files[@]}" = 7
+          expected=$(
+            for file in "${files[@]}"; do
+              digest=$(sha256sum -- "$file")
+              jq -nc --arg name "$file" --arg digest "sha256:${digest%% *}" \
+                '{name: $name, digest: $digest, state: "uploaded"}'
+            done | jq -sc 'sort_by(.name)'
+          )
+          assets=$(gh api "$assets_path")
+          jq -e --argjson expected "$expected" '
+            all(.[]; .name as $name | any($expected[]; .name == $name))
+          ' <<< "$assets" >/dev/null
+          for file in "${files[@]}"; do
+            existing=$(jq -c --arg name "$file" '.[] | select(.name == $name)' <<< "$assets")
+            wanted=$(jq -c --arg name "$file" '.[] | select(.name == $name)' <<< "$expected")
+            if [[ -n "$existing" ]]; then
+              if jq -e --argjson wanted "$wanted" '{name, digest, state} == $wanted' <<< "$existing" >/dev/null; then
+                continue
+              fi
+              # Only a failed upload's empty placeholder can be replaced automatically.
+              jq -e '.state == "starter" and .size == 0' <<< "$existing" >/dev/null
+              asset_id=$(jq -er '.id' <<< "$existing")
+              gh api --method DELETE "$repo/releases/assets/$asset_id" --silent
+            fi
+            curl --fail-with-body --silent --show-error \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Content-Type: application/octet-stream" \
+              --data-binary "@$file" "$upload_url?name=$file" >/dev/null
+          done
+          actual=$(gh api "$assets_path" | jq -c 'map({name, digest, state}) | sort_by(.name)')
+          test "$actual" = "$expected"
+          verify_ref
+          gh api --method PATCH "$release_path" -F draft=false -f make_latest=true --silent

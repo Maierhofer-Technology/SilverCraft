@@ -1,3 +1,4 @@
+mod app_update;
 mod density;
 mod folder;
 mod frame_editor;
@@ -21,13 +22,20 @@ use silvercraft::{
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
 };
 
 enum Operation {
     Saved {
         path: PathBuf,
         focus: Option<ScanFocusReport>,
+    },
+    DngExported {
+        path: PathBuf,
+        infrared_in_source: bool,
     },
     Moved(silvercraft::FilmMove),
     Nudged(NudgeReport),
@@ -62,29 +70,60 @@ pub fn launch(paths: Vec<PathBuf>, folder: Option<PathBuf>) -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(
+    let update = Arc::new(Mutex::new(None));
+    let install_on_exit = Arc::clone(&update);
+    let result = eframe::run_native(
         "SilverCraft",
         options,
-        Box::new(move |cc| Ok(Box::new(SilverCraft::new(&cc.egui_ctx, paths, folder)))),
-    )
+        Box::new(move |cc| {
+            Ok(Box::new(SilverCraft::new(
+                &cc.egui_ctx,
+                paths,
+                folder,
+                install_on_exit,
+            )))
+        }),
+    );
+    let pending = update
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if result.is_ok()
+        && let Some(pending) = pending
+        && let Err(error) = pending.apply()
+    {
+        app_update::show_failure(&error);
+    }
+    result
 }
 
 pub fn install_rps_driver() -> io::Result<String> {
-    let store = packages::driver_store()?;
+    install_scanner_driver(silvercraft::driver_packages::Driver::ReflectaRps10m)
+}
+
+pub fn install_epson_driver() -> io::Result<String> {
+    install_scanner_driver(silvercraft::driver_packages::Driver::EpsonV850)
+}
+
+fn install_scanner_driver(driver: silvercraft::driver_packages::Driver) -> io::Result<String> {
+    let store = packages::driver_store(driver)?;
+    let model = driver.model();
     let available = store.check()?.ok_or_else(|| {
-        io::Error::other("No compatible reflecta scanner driver package is available.")
+        io::Error::other(format!(
+            "No compatible {model} scanner driver package is available."
+        ))
     })?;
     if let Some(installed) = store.installed()?
         && !silvercraft::driver_packages::update_available(&installed.package, &available)
     {
         return Ok(format!(
-            "reflecta RPS 10M driver v{} is installed.",
+            "{model} driver v{} is installed.",
             installed.package.version
         ));
     }
     let installed = store.install(available)?;
     Ok(format!(
-        "Installed reflecta RPS 10M driver v{}.",
+        "Installed {model} driver v{}.",
         installed.package.version
     ))
 }
@@ -138,7 +177,12 @@ struct SilverCraft {
 }
 
 impl SilverCraft {
-    fn new(ctx: &egui::Context, paths: Vec<PathBuf>, folder: Option<PathBuf>) -> Self {
+    fn new(
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        folder: Option<PathBuf>,
+        install_on_exit: Arc<Mutex<Option<app_update::StagedUpdate>>>,
+    ) -> Self {
         ctx.set_theme(egui::Theme::Light);
         ctx.global_style_mut(|style| {
             style.visuals.panel_fill = ribbon::CANVAS;
@@ -166,7 +210,11 @@ impl SilverCraft {
             egui::TextureOptions::LINEAR,
         );
         let (link_sender, link_receiver) = mpsc::channel();
-        let packages = packages::Packages::new(ctx, settings.preferences().check_app_updates);
+        let packages = packages::Packages::new(
+            ctx,
+            settings.preferences().check_app_updates,
+            install_on_exit,
+        );
         Self {
             tabs: vec![tab],
             active: 0,
@@ -462,6 +510,16 @@ impl Workspace {
                     if let Some(warning) = focus.warning {
                         self.status.push_str(&format!(" · {warning}"));
                     }
+                }
+            }
+            Ok(Operation::DngExported {
+                path,
+                infrared_in_source,
+            }) => {
+                self.status = format!("Saved {}", path.display());
+                if infrared_in_source {
+                    self.status
+                        .push_str(" · Infrared remains in the source TIFF");
                 }
             }
             Ok(Operation::Moved(step)) => {
@@ -761,6 +819,43 @@ impl Workspace {
             };
         }
     }
+
+    fn export_dng(&mut self, ctx: &egui::Context) {
+        if self.operation.is_some()
+            || !matches!(self.source, FrameSource::File(_) | FrameSource::Replay)
+        {
+            return;
+        }
+        let source = self.selected_path().map(Path::to_owned);
+        let name = source
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map(|name| name.to_string_lossy());
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_title("Export Linear DNG")
+            .add_filter("Linear DNG", &["dng"])
+            .set_file_name(format!(
+                "{}.dng",
+                name.as_deref().unwrap_or("synthetic-negative")
+            ))
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("dng");
+        }
+        self.start_operation(ctx, "Writing and verifying Linear DNG…", move || {
+            let report = match source {
+                Some(input) => silvercraft::dng::export_tiff(&input, &path),
+                None => silvercraft::dng::export_replay(&path),
+            }?;
+            Ok(Operation::DngExported {
+                path,
+                infrared_in_source: report.infrared_in_source,
+            })
+        });
+    }
 }
 
 impl SilverCraft {
@@ -840,7 +935,7 @@ impl SilverCraft {
                             ui.close();
                             self.packages.open_drivers(ui.ctx());
                         }
-                        let update_label = if self.packages.has_app_update() { "Update available…" } else { "Check for updates…" };
+                        let update_label = if self.packages.has_app_update() { "Update available…" } else { "Search for Updates…" };
                         if ui.button(update_label).clicked() {
                             ui.close();
                             self.packages.open_updates(ui.ctx());
@@ -1130,17 +1225,21 @@ impl Workspace {
                     }
                 });
             }
-            Mode::Export => ribbon::group(ui, "Archival output", 82.0, |ui| {
+            Mode::Export => ribbon::group(ui, "Output", 168.0, |ui| {
+                let can_export = matches!(self.source, FrameSource::File(_) | FrameSource::Replay);
+                if ribbon::action(ui, Icon::Save, "Save TIFF…", can_export, false).clicked() {
+                    self.export();
+                }
                 if ribbon::action(
                     ui,
                     Icon::Save,
-                    "Save TIFF…",
-                    matches!(self.source, FrameSource::File(_) | FrameSource::Replay),
+                    "Save DNG…",
+                    can_export && self.operation.is_none(),
                     false,
                 )
                 .clicked()
                 {
-                    self.export();
+                    self.export_dng(ui.ctx());
                 }
             }),
         }
@@ -1301,7 +1400,10 @@ impl Workspace {
     fn export_panel(&self, ui: &mut Ui) {
         section(ui, "Output");
         ui.strong(self.active_frame_name());
-        ui.label("RGB16 TIFF");
+        ui.label("RGB16 TIFF archive or Linear DNG editing copy");
+        if self.frame.infrared_samples().is_some() {
+            ui.small("The TIFF archive retains the infrared plane.");
+        }
         ui.small(format!(
             "{} × {} px",
             self.frame.width(),

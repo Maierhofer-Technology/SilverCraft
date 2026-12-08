@@ -1,6 +1,6 @@
 # SilverCraft
 
-SilverCraft brings older film and slide scanners back into a modern workflow. It saves the original 16-bit RGB transmission samples as TIFF so you can develop the negative in LightCraft or another editor. The preview can show a positive proof while the archive retains the scanner samples.
+SilverCraft brings older film and slide scanners back into a modern workflow. It archives the original 16-bit transmission samples and exports linear RGB DNG for development in LightCraft. The preview can show a positive proof while the archive retains the scanner samples, including a separate infrared plane when available.
 
 [Download the latest release](https://github.com/Maierhofer-Technology/SilverCraft/releases/latest) · [Report an issue](https://github.com/Maierhofer-Technology/SilverCraft/issues/new/choose) · [Join the discussion](https://github.com/Maierhofer-Technology/SilverCraft/discussions) · [Support on Ko-fi](https://ko-fi.com/maierhofertechnology)
 
@@ -16,14 +16,14 @@ SilverCraft brings older film and slide scanners back into a modern workflow. It
 | Windows | Run the x86-64 or ARM64 Setup executable to install for your user account. | ZIP |
 | Linux | Install the AMD64 or ARM64 Debian package on a compatible system such as Ubuntu 24.04. The desktop uses X11 or XWayland. | TAR.GZ |
 
-Verify packages with the release's `SHA256SUMS`. SilverCraft checks for a newer stable app release at startup when enabled in Settings. Use **File → Check for updates…** to check manually. The app downloads and verifies the matching installer, then opens it on your request.
+Verify packages with the release's `SHA256SUMS`. SilverCraft checks for a newer stable app release at startup when enabled in Settings. Use **File → Search for Updates…** to check manually. On macOS, the app verifies the new bundle, replaces a writable installed copy, and relaunches. Windows and Linux use their verified platform installers.
 
-Use **Scanner drivers…** in SilverCraft to install or update the worker for your platform. The reflecta worker has its own release schedule. [reflecta RPS 10M driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases)
+Use **Scanner drivers…** in SilverCraft to install or update the worker for your platform. Each worker has its own release schedule. [reflecta RPS 10M driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) · [Epson V850 driver releases](https://github.com/Maierhofer-Technology/epson-v850/releases)
 
 | Scanner | Current support |
 | --- | --- |
 | reflecta RPS 10M | Firmware 1.70 was tested on an Intel Mac at 1250 ppi, including RGB16 capture, film transport, fine positioning, and manual focus. |
-| Epson Perfection V850 Pro | USB family discovery. |
+| Epson Perfection V850 Pro | USB family discovery and a downloadable offline planning worker for reflective crops, film holders, and the optional fluid mount. Native image acquisition is pending. |
 | Other models | Open a scanner observation to help investigate support. |
 
 ## Scan and organize a roll
@@ -32,7 +32,7 @@ Use **Scanner drivers…** in SilverCraft to install or update the worker for yo
 2. In **Position & focus**, align the film gate, set focus, and make a **Preview scan**. The first release draws a reduced in-memory preview from the verified 1250 ppi optical profile.
 3. In **Capture**, set a project folder, filename prefix, and next number. For example, a prefix of `2026-08 Verona Leica M2 FP4` yields `2026-08 Verona Leica M2 FP4 - 001.tiff`. **Scan frame** writes and verifies the current frame at full captured resolution. **Save folder settings** saves these settings, manual focus, and the fine-positioning step count in `SilverCraft.toml`.
 4. In **Inspect**, use ↑ and ↓ to step through SilverCraft-generated `.tiff` files in the folder. **Density** reads relative RGB optical density over the original transmission samples. **Edit frames…** assigns an estimated analog capture date, renames or numbers one or all project frames, and can increment a complete timestamp by a fixed interval.
-5. In **Export**, save a copy of the archived TIFF. **Open Folder** lets you review a folder offline. **Open TIFFs…** opens individual RGB16 files, including legacy `.tif` scans.
+5. In **Export**, save a DNG for development. The DNG preserves RGB16 sample values and uses a generic color interpretation for uncalibrated scans. The archive TIFF retains the separate infrared plane. **Open Folder** lets you review a folder offline. **Open TIFFs…** opens individual RGB16 files, including legacy `.tif` scans.
 
 ## Help bring another scanner back
 
