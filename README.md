@@ -1,6 +1,6 @@
 # Epson Perfection V850 Pro
 
-This Rust backend discovers candidates for the Epson Perfection V800, V850 Pro, and GT-X980 family. These models share the `04b8:0151` USB pair. The app needs an independently verified identity exchange before it can distinguish a particular scanner. Film capture and transparency-unit control are pending. [SANE hardware catalog](https://www.sane-project.org/sane-mfgs.html)
+This Rust backend discovers candidates for the Epson Perfection V800, V850 Pro, and GT-X980 family and validates offline scan plans for the V850 Pro. The family shares USB ID `04b8:0151`. Device capture and control of the transparency unit require an independently verified protocol. [SANE hardware catalog](https://www.sane-project.org/sane-mfgs.html)
 
 Place the shared crate in a sibling directory named `scanner-interface`. Run the following in this checkout:
 
@@ -8,8 +8,26 @@ Place the shared crate in a sibling directory named `scanner-interface`. Run the
 cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo run --locked --example discover
+cargo run --locked --example plan
 ```
 
-Discovery reads the operating system's inventory and reports family candidates. No Epson candidate was present in the December 3, 2026 Intel macOS bench check. The next bench test requires the V850 connected by USB. Record descriptors and compare independently observed model and source queries with the physical model label and installed transparency unit. [Epson V800/V850 operating guide](https://files.support.epson.com/docid/cpd4/cpd41530/helpcontents.html)
+## Scan planning
+
+`ScanPlan` takes an arbitrary rectangular crop in micrometers on a bed view with its origin at the upper left. It checks the bed bounds and the crop size for the requested source and rounds the output pixel bounds outward. The film holders describe how the media is mounted. A crop can include the frame, border, or several neighboring frames within the recorded source limits. The plan reports its sample byte count without allocating image data.
+
+| Source | Available scan-plan geometry |
+| --- | --- |
+| Reflective | Scan bed up to 8.5 × 11.7 in |
+| Dry film holder | 35 mm strips, mounted 35 mm slides, 120 medium format, or 4 × 5 in sheet film within a maximum 5.9 × 9.74 in optical aperture |
+| Film area guide | Oversize film up to 8 × 10 in |
+| Epson fluid mount | Maximum 5.9 × 9.74 in optical aperture for film up to 5 × 9 in |
+
+The dimensions limit the planned crop size. The source-specific optical origin and resolution-dependent camera geometry still require a physical observation. The advertised output resolution range is 25 through 12,800 ppi. [Epson specifications](https://epson.com/For-Work/Scanners/Photo-and-Graphics/Epson-Perfection-V850-Pro-Photo-Scanner/p/B11B224201) · [General specifications](https://files.support.epson.com/docid/cpd4/cpd41530.pdf#page=99) · [Fluid-mount instructions](https://files.support.epson.com/docid/cpd4/cpd41530/source/scanners/source/placing_originals/tasks/using_fluid_mount_pv800_v850.html)
+
+Plans preserve positive or negative polarity and request RGB16 or, for holder and fluid modes, RGB16 with a separate IR16 plane. Bench verification needs to establish the sensor's native infrared support, sample encoding, and pixel registration. The planner reports raw infrared as unverified for reflective scanning and the film area guide. Epson documents that its DIGITAL ICE feature is unavailable in film-area-guide mode. [Epson film-area-guide instructions](https://files.support.epson.com/docid/cpd4/cpd41530/source/scanners/source/placing_originals/tasks/placing_film_area_guide_pv800_v850.html)
+
+## Passive device evidence
+
+On December 8, 2026, the macOS I/O Registry on an Intel Mac listed `Epson Perfection V850`, USB vendor and product `04b8:0151`, and USB device revision `0x0100`. Discovery reads the operating system's inventory. Native capture and firmware identification remain unverified. The next bench step is to observe a device-scoped identity and source query independently and compare it with the unit's label and installed transparency unit. [Epson V800/V850 operating guide](https://files.support.epson.com/docid/cpd4/cpd41530/helpcontents.html)
 
 Contributions can include device-detection reports, source-selection observations, and synthetic row-layout fixtures. Remove serial numbers and personal image data before sharing evidence.

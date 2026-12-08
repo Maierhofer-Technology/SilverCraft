@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
-description = "Discovery for the Epson Perfection V800/V850 film scanner family"
+description = "USB discovery and scan planning for the Epson Perfection V850 Pro"
 
 [dependencies]
 scanner-interface = { version = "0.1.0", path = "../scanner-interface" }
