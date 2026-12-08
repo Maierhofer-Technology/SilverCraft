@@ -7,6 +7,7 @@ license = "Apache-2.0"
 description = "USB discovery and scan planning for the Epson Perfection V850 Pro"
 
 [dependencies]
+nusb = "0.2"
 scanner-interface = { version = "0.1.0", path = "../scanner-interface" }
 
 [workspace]
