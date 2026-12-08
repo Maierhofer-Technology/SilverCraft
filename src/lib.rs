@@ -504,6 +504,19 @@ impl ScannerSelection {
             _ => Err(unexpected_driver_reply()),
         }
     }
+    /// Read the film status without initializing or moving the film transport.
+    pub fn film_status(&self) -> io::Result<[u8; 8]> {
+        if !self.capabilities.frame_transport {
+            return Err(unsupported_scanner_operation());
+        }
+        let Some(worker) = &self.worker else {
+            return film_status_at(Some(&self.location));
+        };
+        match driver_call(worker, &self.location, DriverCommand::Status)?.0 {
+            DriverReply::Status { raw } => Ok(raw),
+            _ => Err(unexpected_driver_reply()),
+        }
+    }
     pub fn move_film(&self, direction: FilmDirection) -> io::Result<FilmMove> {
         if !self.capabilities.frame_transport {
             return Err(unsupported_scanner_operation());

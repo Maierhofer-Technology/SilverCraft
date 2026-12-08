@@ -766,6 +766,7 @@ impl Workspace {
                     });
                     Ok(caution)
                 },
+                || scanner.film_status().map(|_| ()),
                 || {
                     let step = scanner.move_film(FilmDirection::Next)?;
                     if !step.expected_index_reported {

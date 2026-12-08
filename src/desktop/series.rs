@@ -3,10 +3,16 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    thread,
+    time::{Duration, Instant},
 };
 
 pub(super) const MIN_FRAMES: u8 = 2;
 pub(super) const MAX_FRAMES: u8 = 40;
+const STATUS_WAIT: Duration = Duration::from_secs(8);
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+// Packaged reflecta worker protocol 1 returns the observed post-capture status as text.
+const REFLECTA_POST_CAPTURE_STATUS: &str = "Command 0xdd returned status 0x08, expected 0x01";
 
 pub(super) struct Plan {
     frames: Vec<(CapturePath, u32)>,
@@ -79,6 +85,7 @@ impl Plan {
         self,
         control: &Control,
         mut capture: impl FnMut(&Path) -> io::Result<Option<String>>,
+        mut read_status: impl FnMut() -> io::Result<()>,
         mut advance: impl FnMut() -> io::Result<()>,
         mut report_progress: impl FnMut(),
     ) -> Outcome {
@@ -106,6 +113,12 @@ impl Plan {
             if index + 1 == count {
                 break;
             }
+            if let Err(stop) =
+                wait_for_status(control, STATUS_WAIT, STATUS_POLL_INTERVAL, &mut read_status)
+            {
+                outcome.stop = Some(stop);
+                break;
+            }
             if control.stop_requested() {
                 outcome.stop = Some(Stop::Cancelled);
                 break;
@@ -121,10 +134,42 @@ impl Plan {
     }
 }
 
+fn wait_for_status(
+    control: &Control,
+    limit: Duration,
+    interval: Duration,
+    mut read_status: impl FnMut() -> io::Result<()>,
+) -> Result<(), Stop> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if control.stop_requested() {
+            return Err(Stop::Cancelled);
+        }
+        let result = read_status();
+        if control.stop_requested() {
+            return Err(Stop::Cancelled);
+        }
+        let Err(error) = result else { return Ok(()) };
+        if error.to_string() != REFLECTA_POST_CAPTURE_STATUS {
+            return Err(Stop::Failed(format!("Could not read film status. {error}")));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining <= interval {
+            return Err(Stop::Failed(format!(
+                "The scanner did not report film status in time. {error}"
+            )));
+        }
+        thread::sleep(interval);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, fs};
+    use std::{
+        cell::{Cell, RefCell},
+        fs,
+    };
 
     #[test]
     fn captures_before_each_advance_and_leaves_existing_files_intact() {
@@ -143,6 +188,7 @@ mod tests {
                 fs::write(path, b"saved")?;
                 Ok(None)
             },
+            || Ok(()),
             || {
                 events.borrow_mut().push("advance".to_owned());
                 Ok(())
@@ -181,6 +227,7 @@ mod tests {
                     }
                     Ok(None)
                 },
+                || Ok(()),
                 || {
                     assert!(!cancel, "a cancelled series moved the film");
                     Err(io::Error::other("unexpected transport index"))
@@ -200,6 +247,84 @@ mod tests {
     }
 
     #[test]
+    fn busy_status_is_rechecked_before_one_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = Plan::reserve(dir.path(), "strip", 1, 2).unwrap();
+        let control = Control::new(2);
+        let reads = Cell::new(0);
+        let advances = Cell::new(0);
+        let outcome = plan.run(
+            &control,
+            |path| {
+                fs::write(path, b"saved")?;
+                Ok(None)
+            },
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    return Err(io::Error::other(REFLECTA_POST_CAPTURE_STATUS));
+                }
+                Ok(())
+            },
+            || {
+                assert_eq!(reads.get(), 2);
+                advances.set(advances.get() + 1);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert_eq!(reads.get(), 2);
+        assert_eq!(advances.get(), 1);
+        assert_eq!(control.completed(), 2);
+        assert!(outcome.stop.is_none());
+    }
+
+    #[test]
+    fn cancellation_during_status_read_stops_before_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = Plan::reserve(dir.path(), "strip", 1, 2).unwrap();
+        let control = Control::new(2);
+        let outcome = plan.run(
+            &control,
+            |path| {
+                fs::write(path, b"saved")?;
+                Ok(None)
+            },
+            || {
+                control.request_stop();
+                Ok(())
+            },
+            || panic!("a cancelled series moved the film"),
+            || {},
+        );
+
+        assert_eq!(control.completed(), 1);
+        assert!(matches!(outcome.stop, Some(Stop::Cancelled)));
+        assert_eq!(fs::read(outcome.last_saved.unwrap().0).unwrap(), b"saved");
+    }
+
+    #[test]
+    fn status_timeout_and_unexpected_failure_report_the_driver_diagnostic() {
+        let control = Control::new(2);
+        let interval = Duration::from_secs(1);
+        for (error, message) in [
+            (
+                REFLECTA_POST_CAPTURE_STATUS,
+                "The scanner did not report film status in time.",
+            ),
+            ("Scanner disconnected.", "Could not read film status."),
+        ] {
+            let result = wait_for_status(&control, Duration::ZERO, interval, || {
+                Err(io::Error::other(error))
+            });
+            assert!(
+                matches!(result, Err(Stop::Failed(text)) if text == format!("{message} {error}"))
+            );
+        }
+    }
+
+    #[test]
     fn a_capture_error_or_saved_frame_warning_prevents_film_advance() {
         for saved in [true, false] {
             let dir = tempfile::tempdir().unwrap();
@@ -214,6 +339,7 @@ mod tests {
                     }
                     Err(io::Error::other("capture failed"))
                 },
+                || panic!("a failed capture polled for transport readiness"),
                 || panic!("a failed capture moved the film"),
                 || {},
             );
