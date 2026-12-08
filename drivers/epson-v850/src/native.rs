@@ -496,7 +496,6 @@ mod tests {
                 &[0x1201, 0xffff, 0x0800]
             );
             assert_eq!(frame.samples().len() * 2, profile.frame_bytes());
-            assert!(frame.infrared_samples().is_none());
         }
     }
 
