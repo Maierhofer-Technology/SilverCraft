@@ -76,8 +76,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "--version" => println!("{}", env!("CARGO_PKG_VERSION")),
         "--protocol" => println!("{WORKER_PROTOCOL}"),
         "--capabilities" => println!(
-            "{}",
-            r#"{"driver":"epson-v850","offline_planning":true,"capture_verified":false,"infrared_verified":false}"#
+            r#"{{"driver":"epson-v850","offline_planning":true,"capture_verified":false,"infrared_verified":false}}"#
         ),
         "--help" => println!("{USAGE}"),
         _ => return Err(io::Error::other(USAGE).into()),
