@@ -2,6 +2,10 @@
 
 This Rust backend discovers candidates for the Epson Perfection V800, V850 Pro, and GT-X980 family and validates offline scan plans for the V850 Pro. The family shares USB ID `04b8:0151`. Device capture and control of the transparency unit require an independently verified protocol. [SANE hardware catalog](https://www.sane-project.org/sane-mfgs.html)
 
+## Install with SilverCraft
+
+Open **Scanner drivers…** in a compatible SilverCraft version to install or update the offline planning worker. Native capture is pending. [Driver releases](https://github.com/Maierhofer-Technology/epson-v850/releases) contain workers for Intel and ARM on macOS, Windows, and Linux, plus `SHA256SUMS`.
+
 Place the shared crate in a sibling directory named `scanner-interface`. Run the following in this checkout:
 
 ```sh
@@ -9,6 +13,7 @@ cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo run --locked --example discover
 cargo run --locked --example plan
+cargo run --locked --bin silvercraft-epson-v850 -- --plan fluid-mount negative 29100 38500 60000 66000 2400 rgb-ir16
 ```
 
 ## Scan planning

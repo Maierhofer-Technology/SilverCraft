@@ -10,6 +10,9 @@ pub use planning::{
     ScanPlan, ScanRequest, ScanSource,
 };
 
+/// Version of the Epson worker's command-line interface.
+pub const WORKER_PROTOCOL: u32 = 1;
+
 /// Matches the shared V800/V850 USB identifiers. Product names vary by region.
 /// A match does not establish a particular model or its capture capability.
 pub fn matches(device: &UsbDevice) -> bool {
