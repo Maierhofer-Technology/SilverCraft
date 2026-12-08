@@ -20,7 +20,7 @@ For bench comparisons, `silvercraft export-rgb16le 3600 2400 input.raw capture.t
 
 Use `silvercraft export-rgbi16le <width> <height> <rgb.raw> <ir.raw> <new.tif>` for a registered RGB and infrared pair. The RGB file has the same layout as above. The infrared file contains one unsigned little-endian 16-bit sample per pixel in the same orientation and crop, with no row padding. The TIFF stores RGB16 first and an explicitly labeled Gray16 infrared image second. The writer verifies both planes sample for sample. The app displays the RGB image and keeps the original TIFF, including IR, when copying it. The two planes can total up to 1 GiB of decoded payload. Scanner-specific IR acquisition and registration still require bench evidence.
 
-Native captures report their physical size from the acquired pixel count and optical pixels per inch. Both TIFF axes record that optical resolution with inches as the unit. A custom scan area selects samples inside the acquired region. SilverCraft applies the same pixel bounds to both planes when infrared is present and preserves the optical resolution of a crop. [Native Epson bench results](bench/2026-12-08-native-epson.md)
+Native captures report their physical size from the acquired pixel count and optical pixels per inch. Both TIFF axes record that optical resolution with inches as the unit. A custom scan area selects samples inside the acquired region. The TIFF description records the crop rectangle in pixels relative to the acquired raster. SilverCraft applies the same pixel bounds to both planes when infrared is present and preserves the optical resolution of a crop. [Native Epson bench results](bench/2026-12-08-native-epson.md)
 
 ## Change a device crate
 

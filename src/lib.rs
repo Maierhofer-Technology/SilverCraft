@@ -238,7 +238,7 @@ fn write_verified_tiff(
     path: &Path,
     origin: FrameOrigin<'_>,
 ) -> io::Result<ExportReport> {
-    write_staged_tiff(frame, path, origin, prepare_output(path)?)
+    write_staged_tiff(frame, path, origin, None, prepare_output(path)?)
 }
 
 static DEVICE_OPERATIONS: DeviceOperations = DeviceOperations(Mutex::new(Vec::new()));
@@ -447,9 +447,12 @@ impl ScannerSelection {
         let output = prepare_output(path)?;
         if self.backend == ScannerBackend::Epson {
             let frame = self.capture_epson(options.resolution_ppi)?;
-            let frame = match roi {
-                Some(area) => crop_frame(&frame, &area)?,
-                None => frame,
+            let (frame, crop) = match roi {
+                Some(area) => {
+                    let crop = SourceCrop::new(area, &frame);
+                    (crop_frame(&frame, &crop.area)?, Some(crop))
+                }
+                None => (frame, None),
             };
             return write_staged_tiff(
                 &frame,
@@ -457,6 +460,7 @@ impl ScannerSelection {
                 FrameOrigin::NativeEpson {
                     dpi: options.resolution_ppi,
                 },
+                crop,
                 output,
             );
         }
@@ -688,6 +692,7 @@ fn write_capture(
             shading: capture.shading.as_ref(),
             focus: capture.focus.as_ref(),
         },
+        None,
         output,
     )
 }
@@ -697,6 +702,22 @@ struct PixelArea {
     y: usize,
     width: usize,
     height: usize,
+}
+
+struct SourceCrop {
+    area: PixelArea,
+    width: u32,
+    height: u32,
+}
+
+impl SourceCrop {
+    fn new(area: PixelArea, source: &RawFrame) -> Self {
+        Self {
+            area,
+            width: source.width(),
+            height: source.height(),
+        }
+    }
 }
 
 fn pixel_area(area: ScanArea, ppi: u32, width: u32, height: u32) -> io::Result<PixelArea> {
@@ -769,6 +790,7 @@ fn write_cropped_capture(
             shading: shading.as_ref(),
             focus: capture.focus.as_ref(),
         },
+        Some(SourceCrop::new(area, &capture.frame)),
         output,
     )
 }
@@ -1148,6 +1170,7 @@ fn write_staged_tiff(
     frame: &RawFrame,
     path: &Path,
     origin: FrameOrigin<'_>,
+    crop: Option<SourceCrop>,
     mut file: tempfile::NamedTempFile,
 ) -> io::Result<ExportReport> {
     let (source, description, provenance) = match origin {
@@ -1202,6 +1225,17 @@ fn write_staged_tiff(
         None => description.to_owned(),
     };
     let mut description = format!("{GENERATED_BY}\n{details}");
+    if let Some(SourceCrop {
+        area,
+        width,
+        height,
+    }) = crop
+    {
+        description.push_str(&format!(
+            "\nSource crop in pixels at X {}, Y {}, width {}, height {}. Origin at the top left of the {width} x {height} acquired raster, X right and Y down.",
+            area.x, area.y, area.width, area.height,
+        ));
+    }
     let infrared = frame.infrared_samples();
     if infrared.is_some() {
         if packed_plane_size(frame.width(), frame.height(), 4).is_none() {
@@ -1622,6 +1656,25 @@ mod tests {
         assert_eq!((output.width(), output.height()), (2, 1));
         assert_eq!(output.samples(), &[15, 16, 17, 18, 19, 20]);
         assert_eq!(output.infrared_samples(), Some([105, 106].as_slice()));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("synthetic-crop.tiff");
+        write_staged_tiff(
+            &output,
+            &path,
+            FrameOrigin::SyntheticReplay,
+            Some(SourceCrop::new(crop, &frame)),
+            prepare_output(&path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(open_rgb16_tiff(&path).unwrap(), output);
+        let mut decoder = Decoder::new(File::open(&path).unwrap()).unwrap();
+        let description = decoder.get_tag_ascii_string(Tag::ImageDescription).unwrap();
+        assert_eq!(
+            description,
+            format!(
+                "{GENERATED_BY}\n{REPLAY_DESCRIPTION}\nSource crop in pixels at X 1, Y 1, width 2, height 1. Origin at the top left of the 4 x 3 acquired raster, X right and Y down.\n{INFRARED_LINK}"
+            ),
+        );
         area.width_um = 301;
         assert!(pixel_area(area, 254, 4, 3).is_err());
     }

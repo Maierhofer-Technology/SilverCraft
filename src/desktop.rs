@@ -360,6 +360,14 @@ impl Workspace {
             Ok((folder, files)) => {
                 self.status = format!("{} folder frames", files.len());
                 let saved_settings = folder::FolderSettings::read(&folder);
+                if self
+                    .folder
+                    .as_ref()
+                    .is_some_and(|current| current != &folder)
+                {
+                    self.folder_settings.resolution_ppi = None;
+                    self.folder_settings.scan_area = None;
+                }
                 self.folder = Some(folder);
                 self.files = files;
                 if self.picking_device {
@@ -2055,4 +2063,41 @@ fn copy_tiff(source: &Path, destination: &Path) -> io::Result<()> {
         .persist_noclobber(destination)
         .map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_change_clears_geometry_when_destination_settings_are_unavailable() {
+        let project = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let invalid = tempfile::tempdir().unwrap();
+        std::fs::write(invalid.path().join(folder::FILE_NAME), "invalid").unwrap();
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::new(&ctx, settings::Preferences::default());
+        let scan_area = ScanArea {
+            x_um: 1_000,
+            y_um: 2_000,
+            width_um: 10_000,
+            height_um: 5_000,
+        };
+        workspace.folder_settings.resolution_ppi = Some(150);
+        workspace.folder_settings.scan_area = Some(scan_area);
+        workspace.set_project(&ctx, project.path().to_owned());
+        assert_eq!(workspace.folder_settings.resolution_ppi, Some(150));
+        assert_eq!(workspace.folder_settings.scan_area, Some(scan_area));
+        workspace.folder_settings.filename_prefix = "Custom name".into();
+        workspace.folder_settings.next_number = 17;
+        for destination in [empty.path(), invalid.path()] {
+            workspace.folder_settings.resolution_ppi = Some(150);
+            workspace.folder_settings.scan_area = Some(scan_area);
+            workspace.set_project(&ctx, destination.to_owned());
+            assert!(workspace.folder_settings.resolution_ppi.is_none());
+            assert!(workspace.folder_settings.scan_area.is_none());
+            assert_eq!(workspace.folder_settings.filename_prefix, "Custom name");
+            assert_eq!(workspace.folder_settings.next_number, 17);
+        }
+    }
 }
