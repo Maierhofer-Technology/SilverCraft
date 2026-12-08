@@ -2,6 +2,11 @@
 
 SilverCraft preserves film scanner samples for later development. Start with the first open milestone in ROADMAP.md and the matching GitHub issue. Keep one user-visible outcome per pull request. The maintainer can discuss work in German. Write repository content, tools, filenames, interface text, GitHub issues, commits, and release material in US English.
 
+## Private photographs and scans
+
+- Never commit, push, or upload private photographs or scans to any repository, including private repositories. This includes negatives, slides, raw files, crops, previews, screenshots displaying the images, and files that embed them.
+- Keep physical test images under the ignored `local-captures/` directory or another local directory outside version control. Keep them out of issue and pull request attachments, CI and release artifacts, and Git history. Use synthetic fixtures or approved public images for shared material.
+
 ## Acquisition and provenance
 
 - Keep protocol behavior in the device crate, the frame contract in scanner-interface, and file handling in the app core. Route desktop, CLI, and MCP commands through the same core operations.

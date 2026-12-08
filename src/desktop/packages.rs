@@ -1,7 +1,7 @@
 use super::app_update::{self, StagedUpdate};
 use eframe::egui;
 use silvercraft::driver_packages::{
-    self, AppUpdate, Available, Driver, EpsonCapabilities, Installed, Store,
+    self, AppUpdate, Available, Catalog, CatalogEntry, Driver, Installed, Store,
 };
 use std::{
     collections::HashMap,
@@ -27,6 +27,10 @@ pub(super) fn driver_store(driver: Driver) -> io::Result<Store> {
 pub(super) struct Packages {
     open: Option<Page>,
     query: String,
+    catalog: Arc<Catalog>,
+    catalog_checked: bool,
+    catalog_message: String,
+    catalog_task: Option<Receiver<io::Result<Catalog>>>,
     drivers: HashMap<Driver, DriverPackage>,
     checked_drivers: bool,
     app_release: Option<AppUpdate>,
@@ -61,7 +65,6 @@ enum Page {
 enum ResultValue {
     DriverReleases([DriverRelease; Driver::ALL.len()]),
     Installed(Installed),
-    EpsonCapabilities(EpsonCapabilities),
     AppRelease(Option<AppUpdate>),
     Installer(PathBuf),
     Staged(StagedUpdate),
@@ -87,6 +90,13 @@ impl Packages {
         let mut packages = Self {
             open: None,
             query: String::new(),
+            catalog: Arc::new(data_folder().map_or_else(
+                |_| Catalog::bundled(),
+                |directory| Catalog::load(&directory),
+            )),
+            catalog_checked: false,
+            catalog_message: String::new(),
+            catalog_task: None,
             drivers,
             checked_drivers: false,
             app_release: None,
@@ -119,6 +129,9 @@ impl Packages {
 
     pub fn open_drivers(&mut self, ctx: &egui::Context) {
         self.open = Some(Page::Drivers);
+        if !self.catalog_checked {
+            self.refresh_catalog(ctx);
+        }
         if self.task.is_none() && !self.checked_drivers {
             self.check_drivers(ctx);
         }
@@ -151,6 +164,7 @@ impl Packages {
     }
 
     fn check_drivers(&mut self, ctx: &egui::Context) {
+        self.checked_drivers = true;
         self.checking_driver = true;
         self.background_check = false;
         self.driver_message = "Checking driver releases…".into();
@@ -162,6 +176,45 @@ impl Packages {
                 }
             })))
         });
+    }
+
+    fn refresh_catalog(&mut self, ctx: &egui::Context) {
+        self.catalog_checked = true;
+        self.catalog_message = "Refreshing scanner catalog…".into();
+        let (sender, receiver) = mpsc::channel();
+        self.catalog_task = Some(receiver);
+        let current = Arc::clone(&self.catalog);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(data_folder().and_then(|directory| current.refresh(&directory)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_catalog(&mut self) {
+        let Some(task) = &self.catalog_task else {
+            return;
+        };
+        let value = match task.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err(io::Error::other("The catalog refresh stopped."))
+            }
+            Ok(value) => value,
+        };
+        self.catalog_task = None;
+        match value {
+            Ok(catalog) => {
+                self.catalog_message = format!("Scanner catalog revision {}.", catalog.revision());
+                self.catalog = Arc::new(catalog);
+            }
+            Err(error) => {
+                self.catalog_message = format!(
+                    "Using local catalog revision {}. {error}",
+                    self.catalog.revision()
+                );
+            }
+        }
     }
 
     fn check_app(&mut self, ctx: &egui::Context, background: bool) {
@@ -176,6 +229,7 @@ impl Packages {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_catalog();
         let Some(task) = &self.task else {
             return;
         };
@@ -189,7 +243,6 @@ impl Packages {
         self.task = None;
         match value {
             Ok(ResultValue::DriverReleases(releases)) => {
-                self.checked_drivers = true;
                 self.driver_message.clear();
                 for release in releases {
                     let entry = self.drivers.entry(release.driver).or_default();
@@ -215,28 +268,6 @@ impl Packages {
                 );
                 self.drivers.entry(driver).or_default().installed = Some(installed);
             }
-            Ok(ResultValue::EpsonCapabilities(capabilities)) => {
-                self.driver_message.clear();
-                let message = format!(
-                    "Offline planning: {}. Capture: {}. Infrared: {}.",
-                    if capabilities.offline_planning {
-                        "available"
-                    } else {
-                        "unavailable"
-                    },
-                    if capabilities.capture_verified {
-                        "verified by the worker"
-                    } else {
-                        "unverified"
-                    },
-                    if capabilities.infrared_verified {
-                        "verified by the worker"
-                    } else {
-                        "unverified"
-                    },
-                );
-                self.drivers.entry(Driver::EpsonV850).or_default().message = message;
-            }
             Ok(ResultValue::AppRelease(release)) => {
                 self.app_message = match &release {
                     Some(update) => format!("SilverCraft v{} is available.", update.version),
@@ -260,7 +291,7 @@ impl Packages {
                 self.app_message = error.to_string();
             }
         }
-        if self.open == Some(Page::Drivers) && !self.checked_drivers && self.background_check {
+        if self.open == Some(Page::Drivers) && !self.checked_drivers {
             self.check_drivers(ctx);
         }
     }
@@ -292,45 +323,79 @@ impl Packages {
                 .desired_width(f32::INFINITY),
         );
         ui.add_space(5.0);
-        let visible: Vec<_> = Driver::ALL
-            .into_iter()
-            .filter(|driver| driver.matches_query(&self.query))
-            .collect();
-        if visible.is_empty() {
-            ui.weak("No drivers match your search.");
-        }
-        for driver in visible {
-            self.show_driver(ui, driver);
-            ui.add_space(6.0);
-        }
-        if ui
-            .add_enabled(
-                self.task.is_none(),
-                egui::Button::new("Check for driver updates"),
-            )
-            .clicked()
-        {
-            self.check_drivers(ui.ctx());
+        let idle = self.task.is_none();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    self.catalog_task.is_none(),
+                    egui::Button::new("Refresh catalog"),
+                )
+                .clicked()
+            {
+                self.refresh_catalog(ui.ctx());
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Check for driver updates"))
+                .clicked()
+            {
+                self.check_drivers(ui.ctx());
+            }
+        });
+        if !self.catalog_message.is_empty() {
+            ui.small(&self.catalog_message);
         }
         if !self.driver_message.is_empty() {
             ui.label(&self.driver_message);
         }
+        let catalog = Arc::clone(&self.catalog);
+        let visible: Vec<_> = catalog
+            .entries()
+            .iter()
+            .filter(|entry| entry.matches_query(&self.query))
+            .collect();
+        if visible.is_empty() {
+            ui.weak("No drivers match your search.");
+        }
+        egui::ScrollArea::vertical()
+            .max_height(380.0)
+            .show(ui, |ui| {
+                for entry in visible {
+                    ui.push_id(entry.id(), |ui| self.show_driver(ui, entry));
+                    ui.add_space(6.0);
+                }
+            });
     }
 
-    fn show_driver(&mut self, ui: &mut egui::Ui, driver: Driver) {
-        let Some(entry) = self.drivers.get(&driver) else {
-            return;
-        };
-        let installed = entry.installed.clone();
-        let available = entry.available.clone();
-        let message = entry.message.clone();
+    fn show_driver(&mut self, ui: &mut egui::Ui, catalog_entry: &CatalogEntry) {
         super::ribbon::floating_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.strong(driver.model());
-            ui.small(match driver {
-                Driver::ReflectaRps10m => "Also listed as PrimeFilm XAs · USB 05e3:0144",
-                Driver::EpsonV850 => "Offline planning · Capture pending · USB 04b8:0151",
-            });
+            ui.strong(catalog_entry.model());
+            if !catalog_entry.aliases().is_empty() {
+                ui.small(catalog_entry.aliases().join(" · "));
+            }
+            if !catalog_entry.usb_ids().is_empty() {
+                ui.small(format!("USB {}", catalog_entry.usb_ids().join(" · ")));
+            }
+            let Some(driver) = catalog_entry.driver() else {
+                ui.small("Catalog listing only. Worker support is pending.");
+                return;
+            };
+            ui.hyperlink_to(
+                "Description",
+                format!(
+                    "https://github.com/Maierhofer-Technology/{}/blob/main/README.md",
+                    catalog_entry.id()
+                ),
+            );
+            let Some(entry) = self.drivers.get(&driver) else {
+                return;
+            };
+            let installed = entry.installed.clone();
+            let available = entry.available.clone();
+            let message = entry.message.clone();
+            if driver == Driver::EpsonV850 {
+                ui.small("Optional offline planning package");
+            }
             if let Some(installed) = &installed {
                 ui.label(format!("Installed v{}", installed.package.version));
             }
@@ -361,23 +426,6 @@ impl Packages {
                             .map(ResultValue::Installed)
                     });
                 }
-            }
-            if let Some(installed) = installed
-                && driver == Driver::EpsonV850
-                && ui
-                    .add_enabled(
-                        self.task.is_none(),
-                        egui::Button::new("Inspect capabilities"),
-                    )
-                    .clicked()
-            {
-                self.checking_driver = true;
-                self.driver_message = "Checking the installed Epson worker…".into();
-                self.start(ui.ctx(), move || {
-                    installed
-                        .epson_capabilities()
-                        .map(ResultValue::EpsonCapabilities)
-                });
             }
             if !message.is_empty() {
                 ui.label(message);

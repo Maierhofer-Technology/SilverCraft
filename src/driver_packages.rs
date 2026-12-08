@@ -1,4 +1,7 @@
 //! First-party scanner workers distributed as GitHub release assets.
+mod catalog;
+
+pub use catalog::{Catalog, CatalogEntry};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -52,14 +55,6 @@ impl Driver {
 
     fn repo(self) -> String {
         format!("Maierhofer-Technology/{}", self.id())
-    }
-
-    pub fn matches_query(self, query: &str) -> bool {
-        let aliases = match self {
-            Self::ReflectaRps10m => "reflecta rps 10m pacific image primefilm xas 05e3 0144",
-            Self::EpsonV850 => "epson perfection v850 pro v800 gtx980 04b8 0151",
-        };
-        matches_query(aliases, query)
     }
 }
 
@@ -389,6 +384,9 @@ fn matches_query(aliases: &str, query: &str) -> bool {
             if haystack.contains(&term) {
                 return true;
             }
+            if term.len() <= 3 {
+                return false;
+            }
             let mut letters = haystack.bytes();
             term.bytes().all(|wanted| letters.any(|b| b == wanted))
         })
@@ -520,6 +518,20 @@ fn extension() -> &'static str {
 }
 
 fn download(url: &str, max_bytes: u64, destination: &Path) -> io::Result<()> {
+    request_download(
+        url,
+        max_bytes,
+        destination,
+        &["--location", "--max-time", "90"],
+    )
+}
+
+fn request_download(
+    url: &str,
+    max_bytes: u64,
+    destination: &Path,
+    options: &[&str],
+) -> io::Result<()> {
     let curl = if cfg!(target_os = "macos") {
         "/usr/bin/curl"
     } else if cfg!(windows) {
@@ -530,7 +542,6 @@ fn download(url: &str, max_bytes: u64, destination: &Path) -> io::Result<()> {
     let status = Command::new(curl)
         .args([
             "--disable",
-            "--location",
             "--fail",
             "--silent",
             "--show-error",
@@ -538,14 +549,13 @@ fn download(url: &str, max_bytes: u64, destination: &Path) -> io::Result<()> {
             "=https",
             "--proto-redir",
             "=https",
-            "--max-time",
-            "90",
             "--max-filesize",
             &max_bytes.to_string(),
             "--user-agent",
             "SilverCraft-Driver-Manager",
-            "--output",
         ])
+        .args(options)
+        .arg("--output")
         .arg(destination)
         .arg(url)
         .stdin(Stdio::null())
@@ -558,7 +568,7 @@ fn download(url: &str, max_bytes: u64, destination: &Path) -> io::Result<()> {
         })?;
     if !status.success() {
         return Err(io::Error::other(
-            "Could not download from GitHub Releases. Check the connection and try again.",
+            "Could not download from GitHub. Check the connection and try again.",
         ));
     }
     Ok(())
@@ -567,17 +577,6 @@ fn download(url: &str, max_bytes: u64, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fuzzy_model_lookup_accepts_separators_aliases_and_partial_names() {
-        for query in ["rps10", "ref rps", "PrimeFilm XAs", "05e3:0144", "rps1m"] {
-            assert!(Driver::ReflectaRps10m.matches_query(query), "{query}");
-        }
-        for query in ["Epson V850", "GT-X980", "04b8:0151"] {
-            assert!(Driver::EpsonV850.matches_query(query), "{query}");
-            assert!(!Driver::ReflectaRps10m.matches_query(query), "{query}");
-        }
-    }
 
     #[test]
     fn selects_only_newest_compatible_hashed_worker() {

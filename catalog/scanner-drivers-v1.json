@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "drivers": [
+    {
+      "id": "reflecta-rps10m",
+      "model": "reflecta RPS 10M",
+      "aliases": ["Pacific Image PrimeFilm XAs"],
+      "usb_ids": ["05e3:0144"]
+    },
+    {
+      "id": "epson-v850",
+      "model": "Epson Perfection V850 Pro",
+      "aliases": ["Epson Perfection V800 Photo", "Epson GT-X980"],
+      "usb_ids": ["04b8:0151"]
+    }
+  ]
+}

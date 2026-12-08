@@ -1,0 +1,9 @@
+# Native Epson dry-holder capture
+
+On Intel macOS, the Epson V850 Pro reported USB ID `04b8:0151`, device revision `0x0100`, ESC/I level `B8`, model `GT-X980`, and firmware `1.11`. The measured configuration used interface 0 with bulk OUT `0x01` and bulk IN `0x82`.
+
+SilverCraft's Rust driver captured the loaded 6 × 6 test negative through the CLI entry point shared with the desktop capture path. The two measured dry-holder profiles cover the same region, about 70.44 × 86.02 mm, starting near 46 × 107 mm in the holder view. The 300 ppi capture delivered 832 × 1,016 RGB16 pixels. The 150 ppi capture delivered 416 × 508 RGB16 pixels and took about 21 seconds. The TIFF writer verified every sample and stored the measured profile's resolution on both axes with inches as the unit. LibTIFF confirmed both sizes and resolutions.
+
+A desktop capture from a dedicated Epson scanner tab used a 60 × 60 mm crop at 300 ppi. SilverCraft persisted the requested crop in the scan folder's `SilverCraft.toml`, then saved a 709 × 709 RGB16 TIFF. LibTIFF confirmed the 300 pixels per inch tags on both axes. The output spans about 60.03 mm on each axis after rounding to whole pixels.
+
+The reference observer also obtained a separate 8-bit infrared raster with the 300 ppi settings. A multiscale comparison of edges in the reference RGB and infrared rasters found the same orientation and no consistent shift of a whole pixel. One pair leaves registration across the entire scan area and repeatability unverified. Device setup also requires further validation before the native driver can publish a paired infrared plane. Bench negatives, images, and raw traces are retained locally under the project privacy rules. [Epson specifications](https://download4.epson.biz/sec_pubs/epson_perfection_v800__v850/useg/en/html/specs_2.htm) · [Reference observer release](https://github.com/grahamsz/epscan/releases/tag/v0.1.0)

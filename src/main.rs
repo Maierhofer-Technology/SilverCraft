@@ -11,6 +11,8 @@ const USAGE: &str = "SilverCraft
   silvercraft project <folder>             Inspect a SilverCraft project folder
   silvercraft install-rps-driver          Install or update the reflecta RPS 10M driver
   silvercraft install-epson-driver        Install or update the Epson V850 planning driver
+  silvercraft scan-epson-v850 <new.tif> [--ppi 150|300]
+                                           Scan the verified Epson film-holder crop
   silvercraft scan-rps10m <new.tif> [--focus 1..30]  Scan the current film gate at 1250 ppi
   silvercraft move-rps10m <next|previous>  Request one relative film-frame step
   silvercraft focus-rps10m [1..30]         Read or set manual focus
@@ -81,6 +83,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 rest.first().and_then(|a| a.to_str()),
                 Some(
                     "scan-rps10m"
+                        | "scan-epson-v850"
                         | "move-rps10m"
                         | "focus-rps10m"
                         | "nudge-rps10m"
@@ -118,6 +121,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [command, paths @ ..] if command == OsStr::new("view") && !paths.is_empty() => {
             desktop::launch(paths.iter().map(PathBuf::from).collect(), None)?
+        }
+        [command, path] if command == OsStr::new("scan-epson-v850") => println!(
+            "{}",
+            serde_json::to_string_pretty(&silvercraft::scan_epson_v850_at(
+                location,
+                Path::new(path),
+                300
+            )?)?
+        ),
+        [command, path, flag, resolution]
+            if command == OsStr::new("scan-epson-v850") && flag == OsStr::new("--ppi") =>
+        {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::scan_epson_v850_at(
+                    location,
+                    Path::new(path),
+                    dimension(resolution)?
+                )?)?
+            )
         }
         [command, path] if command == OsStr::new("scan-rps10m") => println!(
             "{}",

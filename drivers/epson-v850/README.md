@@ -33,6 +33,8 @@ Plans preserve positive or negative polarity and request RGB16 or, for holder an
 
 ## Passive device evidence
 
-On December 8, 2026, the macOS I/O Registry on an Intel Mac listed `Epson Perfection V850`, USB vendor and product `04b8:0151`, and USB device revision `0x0100`. Discovery reads the operating system's inventory. Native capture and firmware identification remain unverified. The next bench step is to observe a device-scoped identity and source query independently and compare it with the unit's label and installed transparency unit. [Epson V800/V850 operating guide](https://files.support.epson.com/docid/cpd4/cpd41530/helpcontents.html)
+On December 8, 2026, the macOS I/O Registry on an Intel Mac listed `Epson Perfection V850`, USB vendor and product `04b8:0151`, and USB device revision `0x0100`. A read-only extended identity query returned command level B8, model `GT-X980`, and firmware `1.11`. The experimental native path checks this identity and the observed USB configuration before attempting a measured holder profile. The 300 ppi profile uses device pixel origin `(543, 1264)` and yields an 832 × 1016 RGB16 raster. The 150 ppi profile uses `(272, 632)` and yields a 416 × 508 RGB16 raster. Infrared registration and acquisition remain separate bench work. [Epson V800/V850 operating guide](https://files.support.epson.com/docid/cpd4/cpd41530/helpcontents.html)
+
+The protocol implementation draws on the independently observed USB exchange and the manufacturer's description of the extended command framing in sections 3.3 and 4.30–4.34. [Epson ESC/I command specification](https://stephan.win31.de/perf1200.pdf#page=13)
 
 Contributions can include device-detection reports, source-selection observations, and synthetic row-layout fixtures. Remove serial numbers and personal image data before sharing evidence.

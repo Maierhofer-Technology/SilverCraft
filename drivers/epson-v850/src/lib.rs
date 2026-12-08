@@ -1,10 +1,14 @@
-//! Passive discovery and offline scan planning for the Epson Perfection V850 Pro.
+//! Discovery, offline planning, and guarded holder acquisition for the Epson V850.
 #![forbid(unsafe_code)]
 
+mod native;
 mod planning;
 
 use scanner_interface::UsbDevice;
 
+pub use native::{
+    HOLDER_150PPI, HOLDER_300PPI, capture_holder_150ppi, capture_holder_300ppi, identify_at,
+};
 pub use planning::{
     BedRect, CaptureAvailability, FilmMount, FilmPolarity, PixelRect, PlanError, ScanChannels,
     ScanPlan, ScanRequest, ScanSource,
