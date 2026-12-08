@@ -10,6 +10,7 @@ const USAGE: &str = "SilverCraft
   silvercraft view <frame.tif>…             Open RGB16 TIFFs in the scan workspace
   silvercraft project <folder>             Inspect a SilverCraft project folder
   silvercraft install-rps-driver          Install or update the reflecta RPS 10M driver
+  silvercraft install-epson-driver        Install or update the Epson V850 planning driver
   silvercraft scan-rps10m <new.tif> [--focus 1..30]  Scan the current film gate at 1250 ppi
   silvercraft move-rps10m <next|previous>  Request one relative film-frame step
   silvercraft focus-rps10m [1..30]         Read or set manual focus
@@ -21,6 +22,10 @@ const USAGE: &str = "SilverCraft
   silvercraft export-replay <new.tif>      Save and verify a synthetic 16-bit RGB frame
   silvercraft export-rgb16le <width> <height> <input.raw> <new.tif>
                                            Save and verify an externally supplied packed RGB16LE plane
+  silvercraft export-rgbi16le <width> <height> <rgb.raw> <ir.raw> <new.tif>
+                                           Archive aligned RGB16LE and Gray16LE infrared planes
+  silvercraft export-dng <archive.tiff> <new.dng>
+                                           Export the archive's RGB samples as a linear DNG
   silvercraft mcp --output-dir <folder>    Start the native stdio MCP server";
 
 fn dimension(value: &OsStr) -> io::Result<u32> {
@@ -105,6 +110,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [command] if command == OsStr::new("install-rps-driver") => {
             println!("{}", desktop::install_rps_driver()?);
         }
+        [command] if command == OsStr::new("install-epson-driver") => {
+            println!("{}", desktop::install_epson_driver()?);
+        }
         [command, folder] if command == OsStr::new("project") => {
             desktop::launch(Vec::new(), Some(PathBuf::from(folder)))?
         }
@@ -187,6 +195,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 serde_json::to_string_pretty(&silvercraft::export_rgb16le(
                     dimension(width)?,
                     dimension(height)?,
+                    Path::new(input),
+                    Path::new(output)
+                )?)?
+            )
+        }
+        [command, width, height, rgb, infrared, output]
+            if command == OsStr::new("export-rgbi16le") =>
+        {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::export_rgb16le_with_infrared(
+                    dimension(width)?,
+                    dimension(height)?,
+                    Path::new(rgb),
+                    Path::new(infrared),
+                    Path::new(output)
+                )?)?
+            )
+        }
+        [command, input, output] if command == OsStr::new("export-dng") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::dng::export_tiff(
                     Path::new(input),
                     Path::new(output)
                 )?)?
