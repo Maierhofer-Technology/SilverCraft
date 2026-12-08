@@ -5,6 +5,7 @@ mod frame_editor;
 mod naming;
 mod packages;
 mod ribbon;
+mod series;
 mod settings;
 mod start;
 
@@ -16,8 +17,9 @@ use reflecta_rps10m::film_nudge::{MAX_NUDGE_STEPS, NOMINAL_STEP_MM};
 use ribbon::{Icon, Mode};
 use scanner_interface::{RawFrame, replay_frame};
 use silvercraft::{
-    FilmDirection, FocusReport, NudgeReport, ScanFocusReport, ScannerCandidate, ScannerSelection,
-    export_replay, open_rgb16_tiff_with_shading, project_frames, scanner_candidates,
+    FilmDirection, FocusReport, NudgeReport, ScanArea, ScanFocusReport, ScanOptions,
+    ScannerCandidate, ScannerSelection, export_replay, open_rgb16_tiff_with_shading,
+    project_frames, scanner_candidates,
 };
 use std::{
     io,
@@ -33,6 +35,7 @@ enum Operation {
         path: PathBuf,
         focus: Option<ScanFocusReport>,
     },
+    SeriesFinished(series::Outcome),
     DngExported {
         path: PathBuf,
         infrared_in_source: bool,
@@ -146,6 +149,8 @@ struct Workspace {
     loose_files: Vec<PathBuf>,
     source: FrameSource,
     operation: Option<Receiver<io::Result<Operation>>>,
+    series: Option<Arc<series::Control>>,
+    series_setup: Option<u8>,
     texture: TextureHandle,
     histogram: [[usize; 64]; 3],
     candidates: Vec<ScannerCandidate>,
@@ -258,6 +263,8 @@ impl Workspace {
             loose_files: Vec::new(),
             source: FrameSource::Empty,
             operation: None,
+            series: None,
+            series_setup: None,
             frame,
             shading: None,
             texture,
@@ -353,6 +360,14 @@ impl Workspace {
             Ok((folder, files)) => {
                 self.status = format!("{} folder frames", files.len());
                 let saved_settings = folder::FolderSettings::read(&folder);
+                if self
+                    .folder
+                    .as_ref()
+                    .is_some_and(|current| current != &folder)
+                {
+                    self.folder_settings.resolution_ppi = None;
+                    self.folder_settings.scan_area = None;
+                }
                 self.folder = Some(folder);
                 self.files = files;
                 if self.picking_device {
@@ -512,6 +527,25 @@ impl Workspace {
                     }
                 }
             }
+            Ok(Operation::SeriesFinished(outcome)) => {
+                let Some(control) = self.series.take() else {
+                    return;
+                };
+                self.refresh_project();
+                if let Some((path, number)) = outcome.last_saved {
+                    self.folder_settings.next_number = number.saturating_add(1);
+                    self.open_file(ctx, path);
+                }
+                self.reported_focus = None;
+                let saved = format!("{} of {} frames saved", control.completed(), control.total);
+                self.status = match outcome.stop {
+                    None => format!("Series complete · {saved}"),
+                    Some(series::Stop::Cancelled) => format!("Series stopped · {saved}"),
+                    Some(series::Stop::Failed(error)) => {
+                        format!("Series stopped · {saved}. {error}")
+                    }
+                };
+            }
             Ok(Operation::DngExported {
                 path,
                 infrared_in_source,
@@ -596,6 +630,7 @@ impl Workspace {
                 self.scanner = Some(scanner);
             }
             Err(error) => {
+                self.series = None;
                 self.connecting = None;
                 self.reported_focus = None;
                 self.status = error.to_string();
@@ -643,6 +678,22 @@ impl Workspace {
         });
     }
 
+    fn scan_options(&self) -> ScanOptions {
+        let resolutions = self
+            .scanner
+            .as_ref()
+            .map(ScannerSelection::capture_resolutions)
+            .unwrap_or(&[1250]);
+        ScanOptions {
+            resolution_ppi: self
+                .folder_settings
+                .resolution_ppi
+                .filter(|value| resolutions.contains(value))
+                .unwrap_or(resolutions[0]),
+            area: self.folder_settings.scan_area,
+        }
+    }
+
     fn start_scan(&mut self, ctx: &egui::Context) {
         let (Some(scanner), Some(folder)) = (self.scanner.clone(), &self.folder) else {
             return;
@@ -660,14 +711,112 @@ impl Workspace {
         };
         self.folder_settings.next_number = number.saturating_add(1);
         let focus = self.folder_settings.manual_focus;
-        let message = format!("Scanning at 1250 ppi · {}…", self.scan_focus_label());
+        let options = self.scan_options();
+        let message = format!("Scanning at {} ppi…", options.resolution_ppi);
         self.start_operation(ctx, &message, move || {
-            let report = scanner.scan(&reservation.0, focus)?;
+            let report = scanner.scan_with_options(&reservation.0, focus, options)?;
             Ok(Operation::Saved {
                 path: reservation.0.clone(),
                 focus: report.focus,
             })
         });
+    }
+
+    fn can_start_series(&self) -> bool {
+        self.operation.is_none()
+            && self.folder.is_some()
+            && self.scanner.as_ref().is_some_and(|scanner| {
+                scanner.capabilities.capture && scanner.capabilities.frame_transport
+            })
+    }
+
+    fn has_film_controls(&self) -> bool {
+        self.scanner.as_ref().is_some_and(|scanner| {
+            let caps = scanner.capabilities;
+            caps.frame_transport || caps.fine_transport || caps.manual_focus
+        })
+    }
+
+    fn start_series(&mut self, ctx: &egui::Context, count: u8) {
+        if !self.can_start_series() {
+            return;
+        }
+        let (Some(scanner), Some(folder)) = (self.scanner.clone(), &self.folder) else {
+            return;
+        };
+        let plan = match series::Plan::reserve(
+            folder,
+            &self.folder_settings.filename_prefix,
+            self.folder_settings.next_number,
+            count,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.status = format!("Could not start series. {error}");
+                return;
+            }
+        };
+        let control = Arc::new(series::Control::new(count));
+        self.series = Some(Arc::clone(&control));
+        let focus = self.folder_settings.manual_focus;
+        let options = self.scan_options();
+        let progress = ctx.clone();
+        self.start_operation(ctx, "Capturing the film series…", move || {
+            let outcome = plan.run(
+                &control,
+                |path| {
+                    let report = scanner.scan_with_options(path, focus, options)?;
+                    let caution = report.focus.and_then(|focus| {
+                        focus.warning.or_else(|| {
+                            (!focus.matched_before_and_after)
+                                .then(|| "Inspect focus before continuing.".into())
+                        })
+                    });
+                    Ok(caution)
+                },
+                || scanner.film_status().map(|_| ()),
+                || {
+                    let step = scanner.move_film(FilmDirection::Next)?;
+                    if !step.expected_index_reported {
+                        return Err(io::Error::other(
+                            "The scanner did not report the expected next index.",
+                        ));
+                    }
+                    Ok(())
+                },
+                || progress.request_repaint(),
+            );
+            Ok(Operation::SeriesFinished(outcome))
+        });
+    }
+
+    fn show_series_setup(&mut self, ctx: &egui::Context) {
+        let Some(mut count) = self.series_setup else {
+            return;
+        };
+        let mut start = false;
+        let mut cancel = false;
+        let response = egui::Modal::new(egui::Id::new("capture-series")).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.heading("Scan film series");
+            ui.label("Align the first full frame and confirm that the strip has enough frames. Keep the scanner in view while it advances between captures.");
+            ui.horizontal(|ui| {
+                ui.label("Frames");
+                ui.add(egui::DragValue::new(&mut count).range(series::MIN_FRAMES..=series::MAX_FRAMES));
+            });
+            ui.horizontal(|ui| {
+                cancel = ui.button("Cancel").clicked();
+                start = ui.add_enabled(self.can_start_series(), egui::Button::new("Start series")).clicked();
+            });
+        });
+        self.series_setup = if start || cancel || response.should_close() {
+            None
+        } else {
+            Some(count)
+        };
+        if start {
+            self.start_series(ctx, count);
+        }
     }
 
     fn start_preview(&mut self, ctx: &egui::Context) {
@@ -958,7 +1107,7 @@ impl SilverCraft {
                         }
                     });
                     if !compact {
-                        let room = (ui.available_width() - 218.0).max(0.0);
+                        let room = (ui.available_width() - 270.0).max(0.0);
                         ui.allocate_ui_with_layout(
                             vec2(room, 28.0), egui::Layout::left_to_right(egui::Align::Center),
                             |ui| self.scanner_tabs(ui),
@@ -970,9 +1119,19 @@ impl SilverCraft {
                         if ribbon::icon_button(ui, Icon::Settings, "Settings", false).clicked() {
                             self.settings.open();
                         }
+                        let update_available = self.packages.has_app_update();
+                        if ui.add(
+                            egui::Button::new(RichText::new("Updates").size(11.5))
+                                .fill(Color32::from_rgb(65, 50, 42))
+                                .selected(update_available)
+                                .corner_radius(12)
+                                .min_size(vec2(0.0, 25.0)),
+                        ).on_hover_text(if update_available { "Update available" } else { "Check for SilverCraft updates" }).clicked() {
+                            self.packages.open_updates(ui.ctx());
+                        }
                         for (label, url, tooltip) in [
                             ("New issue", "https://github.com/Maierhofer-Technology/SilverCraft/issues/new/choose", "Open the SilverCraft issue form in your browser"),
-                            ("Ko-fi", "https://ko-fi.com/maierhofertechnology", "Open Maierhofer Technology’s Ko-fi page in your browser"),
+                            ("☕ Donate", "https://ko-fi.com/maierhofertechnology", "Open Maierhofer Technology’s Ko-fi page in your browser"),
                         ] {
                             let clicked = ui.add(
                                 egui::Button::new(RichText::new(label).size(11.5))
@@ -1075,6 +1234,22 @@ impl Workspace {
                     if self.operation.is_some() {
                         ui.spinner();
                     }
+                    if let Some(series) = &self.series {
+                        ui.small(format!(
+                            "{} of {} frames saved",
+                            series.completed(),
+                            series.total
+                        ));
+                        if ui
+                            .add_enabled(!series.stop_requested(), egui::Button::new("Stop series"))
+                            .clicked()
+                        {
+                            series.request_stop();
+                        }
+                        if series.stop_requested() {
+                            ui.small("Stopping after the current operation…");
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.small("Maierhofer-Technology");
                     });
@@ -1158,6 +1333,21 @@ impl Workspace {
                         self.start_scan(ui.ctx());
                     }
                 });
+                if self
+                    .scanner
+                    .as_ref()
+                    .is_some_and(|s| s.capabilities.frame_transport)
+                {
+                    ui.separator();
+                    ribbon::group(ui, "Film series", 82.0, |ui| {
+                        if ribbon::action(ui, Icon::Scan, "Scan series…", self.can_start_series(), false)
+                            .on_hover_text("Capture consecutive full frames from the operator-aligned starting position")
+                            .clicked()
+                        {
+                            self.series_setup = Some(3);
+                        }
+                    });
+                }
             }
             Mode::PositionFocus => {
                 let can_preview = self.operation.is_none()
@@ -1167,16 +1357,16 @@ impl Workspace {
                         .is_some_and(|s| s.capabilities.capture);
                 ribbon::group(ui, "Preview", 82.0, |ui| {
                     if ribbon::action(ui, Icon::Scan, "Preview scan", can_preview, false)
-                        .on_hover_text(
-                            "Acquire at the verified 1250 ppi profile and show a reduced preview.",
-                        )
+                        .on_hover_text("Acquire at the selected scanner's preview profile.")
                         .clicked()
                     {
                         self.start_preview(ui.ctx());
                     }
                 });
-                ui.separator();
-                self.position_and_focus(ui);
+                if self.has_film_controls() {
+                    ui.separator();
+                    self.position_and_focus(ui);
+                }
             }
             Mode::Inspect => {
                 ribbon::group(ui, "Magnification", 159.0, |ui| {
@@ -1289,11 +1479,15 @@ impl Workspace {
         }
         ui.separator();
         ui.strong("File names");
-        ui.label("Prefix");
-        ui.text_edit_singleline(&mut self.folder_settings.filename_prefix);
-        ui.horizontal(|ui| {
-            ui.label("Next number");
-            ui.add(egui::DragValue::new(&mut self.folder_settings.next_number).range(0..=u32::MAX));
+        ui.add_enabled_ui(self.series.is_none(), |ui| {
+            ui.label("Prefix");
+            ui.text_edit_singleline(&mut self.folder_settings.filename_prefix);
+            ui.horizontal(|ui| {
+                ui.label("Next number");
+                ui.add(
+                    egui::DragValue::new(&mut self.folder_settings.next_number).range(0..=u32::MAX),
+                );
+            });
         });
         match naming::filename(
             &self.folder_settings.filename_prefix,
@@ -1306,7 +1500,75 @@ impl Workspace {
                 ui.colored_label(ui.visuals().error_fg_color, error.to_string());
             }
         }
+        if self.scanner.is_some() {
+            self.scan_geometry_panel(ui);
+        }
         self.save_folder_button(ui);
+    }
+
+    fn scan_geometry_panel(&mut self, ui: &mut Ui) {
+        let Some(scanner) = &self.scanner else {
+            return;
+        };
+        let resolutions = scanner.capture_resolutions();
+        let mut resolution = self.scan_options().resolution_ppi;
+        ui.separator();
+        ui.strong("Scan area");
+        ui.add_enabled_ui(self.operation.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Optical resolution");
+                egui::ComboBox::from_id_salt("capture-resolution")
+                    .selected_text(format!("{resolution} ppi"))
+                    .show_ui(ui, |ui| {
+                        for &ppi in resolutions {
+                            if ui
+                                .selectable_value(&mut resolution, ppi, format!("{ppi} ppi"))
+                                .clicked()
+                            {
+                                self.folder_settings.resolution_ppi = Some(ppi);
+                            }
+                        }
+                    });
+            });
+            let mut custom = self.folder_settings.scan_area.is_some();
+            if ui
+                .checkbox(&mut custom, "Custom scan area")
+                .on_hover_text("Crop within the captured region with offsets from its top left.")
+                .changed()
+            {
+                self.folder_settings.scan_area = custom.then_some(ScanArea {
+                    x_um: 0,
+                    y_um: 0,
+                    width_um: 35_000,
+                    height_um: 23_000,
+                });
+            }
+            if let Some(area) = &mut self.folder_settings.scan_area {
+                egui::Grid::new("capture-roi-fields").show(ui, |ui| {
+                    for (label, value, minimum) in [
+                        ("Left", &mut area.x_um, 0.0),
+                        ("Top", &mut area.y_um, 0.0),
+                        ("Width", &mut area.width_um, 0.001),
+                        ("Height", &mut area.height_um, 0.001),
+                    ] {
+                        let mut millimeters = f64::from(*value) / 1000.0;
+                        ui.label(label);
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut millimeters)
+                                    .range(minimum..=300.0)
+                                    .speed(0.1)
+                                    .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            *value = (millimeters * 1000.0).round() as u32;
+                        }
+                        ui.end_row();
+                    }
+                });
+            }
+        });
     }
 
     fn save_folder_button(&mut self, ui: &mut Ui) {
@@ -1379,8 +1641,8 @@ impl Workspace {
     }
 
     fn position_panel(&mut self, ui: &mut Ui) {
-        section(ui, "Film gate");
-        if self.scanner.is_some() {
+        if self.has_film_controls() {
+            section(ui, "Film gate");
             ui.label(format!(
                 "{:.3} mm nominal travel",
                 f64::from(self.folder_settings.fine_position_steps) * NOMINAL_STEP_MM
@@ -1392,7 +1654,12 @@ impl Workspace {
                 ui.small(format!("Device reported focus {value}"));
             }
         } else {
-            ui.weak("Choose a scanner in a new tab to use film and focus controls.");
+            section(ui, "Preview");
+            if self.scanner.is_some() {
+                ui.weak("Position the film in its holder, then run a preview scan.");
+            } else {
+                ui.weak("Choose a scanner in a new tab to make a preview scan.");
+            }
         }
         self.save_folder_button(ui);
     }
@@ -1728,12 +1995,22 @@ impl eframe::App for SilverCraft {
         for tab in &mut self.tabs {
             tab.poll_operation(ui.ctx());
         }
+        if ui.ctx().input(|input| input.viewport().close_requested())
+            && self.tabs.iter().any(|tab| tab.series.is_some())
+        {
+            for control in self.tabs.iter().filter_map(|tab| tab.series.as_ref()) {
+                control.request_stop();
+            }
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         while let Ok((label, result)) = self.link_receiver.try_recv() {
             if let Err(error) = result {
                 self.link_error = Some(format!("{label}: {error}"));
             }
         }
         if self.tabs[self.active].frame_editor.is_none()
+            && self.tabs[self.active].series_setup.is_none()
             && !self.settings.is_open()
             && !self.packages.is_open()
         {
@@ -1765,6 +2042,7 @@ impl eframe::App for SilverCraft {
             }
         }
         self.tabs[self.active].show_frame_editor(ui.ctx());
+        self.tabs[self.active].show_series_setup(ui.ctx());
         self.packages.show(
             ui.ctx(),
             self.tabs.iter().all(|tab| tab.operation.is_none()),
@@ -1795,4 +2073,41 @@ fn copy_tiff(source: &Path, destination: &Path) -> io::Result<()> {
         .persist_noclobber(destination)
         .map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_change_clears_geometry_when_destination_settings_are_unavailable() {
+        let project = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let invalid = tempfile::tempdir().unwrap();
+        std::fs::write(invalid.path().join(folder::FILE_NAME), "invalid").unwrap();
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::new(&ctx, settings::Preferences::default());
+        let scan_area = ScanArea {
+            x_um: 1_000,
+            y_um: 2_000,
+            width_um: 10_000,
+            height_um: 5_000,
+        };
+        workspace.folder_settings.resolution_ppi = Some(150);
+        workspace.folder_settings.scan_area = Some(scan_area);
+        workspace.set_project(&ctx, project.path().to_owned());
+        assert_eq!(workspace.folder_settings.resolution_ppi, Some(150));
+        assert_eq!(workspace.folder_settings.scan_area, Some(scan_area));
+        workspace.folder_settings.filename_prefix = "Custom name".into();
+        workspace.folder_settings.next_number = 17;
+        for destination in [empty.path(), invalid.path()] {
+            workspace.folder_settings.resolution_ppi = Some(150);
+            workspace.folder_settings.scan_area = Some(scan_area);
+            workspace.set_project(&ctx, destination.to_owned());
+            assert!(workspace.folder_settings.resolution_ppi.is_none());
+            assert!(workspace.folder_settings.scan_area.is_none());
+            assert_eq!(workspace.folder_settings.filename_prefix, "Custom name");
+            assert_eq!(workspace.folder_settings.next_number, 17);
+        }
+    }
 }

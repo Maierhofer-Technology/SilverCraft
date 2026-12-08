@@ -200,7 +200,7 @@ impl SilverCraft {
                         let status = if in_use {
                             "Open in another tab"
                         } else if epson {
-                            "Planning driver…"
+                            "Connect Epson"
                         } else if !device.capture_requires_identification {
                             "Discovery only"
                         } else if self.packages.installed(Driver::ReflectaRps10m).is_some() {
@@ -232,7 +232,14 @@ impl SilverCraft {
                     });
                     if let Some(candidate) = candidate {
                         if candidate.usb_id == Driver::EpsonV850.usb_id() {
-                            self.packages.open_driver(ui.ctx(), Driver::EpsonV850);
+                            tab.connecting = Some(candidate.location.clone());
+                            tab.start_operation(
+                                ui.ctx(),
+                                "Identifying the Epson film scanner…",
+                                move || {
+                                    ScannerSelection::connect(&candidate).map(Operation::Connected)
+                                },
+                            );
                         } else if let Some(worker) =
                             self.packages.installed(Driver::ReflectaRps10m).cloned()
                         {

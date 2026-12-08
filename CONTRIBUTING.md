@@ -14,6 +14,8 @@ Open an issue with the expected result and a way to test it. Use **Scanner obser
 
 Record only data you are entitled to share. For a USB observation, record the printed model, USB IDs, host OS, and the operation you performed. Include firmware and media type when known. Remove device serial numbers, personal file paths, and images of identifiable people. Cite public specifications by section and observations by evidence ID or issue. Keep vendor code, disassembly, firmware blobs, and third-party backend implementations outside the implementation tree and implementation prompts.
 
+Keep private photographs, scans, and all derived previews local. Use synthetic fixtures or approved public images in repositories, issues, pull requests, CI logs and artifacts, and releases. Keep physical test images in the ignored `local-captures/` directory. [Project instructions](AGENTS.md#private-photographs-and-scans)
+
 ## Develop and verify
 
 Clone the repository and create a topic branch from `main`. The app checkout includes its pinned scanner sources. Review the project instructions before working with hardware, changing exports, or adding a dependency. [Project instructions](AGENTS.md)

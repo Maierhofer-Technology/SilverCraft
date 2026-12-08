@@ -36,6 +36,9 @@ enum FrameOrigin<'a> {
     SyntheticReplay,
     ExternalRgb16Le,
     ExternalRgbi16Le,
+    NativeEpson {
+        dpi: u32,
+    },
     NativeRps {
         dpi: u32,
         shading: Option<&'a ShadingCalibration>,
@@ -65,7 +68,7 @@ fn classify_usb_devices(devices: Vec<UsbDevice>) -> Vec<ScannerCandidate> {
         let (family, capture_requires_identification) = if reflecta_rps10m::matches(&device) {
             ("Reflecta RPS family", true)
         } else if epson_v850::matches(&device) {
-            ("Epson V800/V850 family", false)
+            ("Epson V800/V850 family", true)
         } else {
             continue;
         };
@@ -89,12 +92,45 @@ pub struct ExportReport {
     pub provenance: Option<&'static str>,
     pub width: u32,
     pub height: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physical_size: Option<PhysicalSize>,
     pub bits_per_channel: u8,
     pub verified_rgb_samples: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_ir_samples: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus: Option<ScanFocusReport>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct PhysicalSize {
+    pub resolution_ppi: u32,
+    pub width_mm: f64,
+    pub height_mm: f64,
+}
+
+/// A rectangle in micrometers on the scanner source, X right and Y down.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+pub struct ScanArea {
+    pub x_um: u32,
+    pub y_um: u32,
+    pub width_um: u32,
+    pub height_um: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScanOptions {
+    pub resolution_ppi: u32,
+    pub area: Option<ScanArea>,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            resolution_ppi: 1250,
+            area: None,
+        }
+    }
 }
 
 pub fn export_replay(path: &Path) -> io::Result<ExportReport> {
@@ -202,7 +238,7 @@ fn write_verified_tiff(
     path: &Path,
     origin: FrameOrigin<'_>,
 ) -> io::Result<ExportReport> {
-    write_staged_tiff(frame, path, origin, prepare_output(path)?)
+    write_staged_tiff(frame, path, origin, None, prepare_output(path)?)
 }
 
 static DEVICE_OPERATIONS: DeviceOperations = DeviceOperations(Mutex::new(Vec::new()));
@@ -267,11 +303,44 @@ pub struct ScannerSelection {
     pub firmware: String,
     pub capabilities: ScannerCapabilities,
     #[serde(skip)]
+    backend: ScannerBackend,
+    #[serde(skip)]
     worker: Option<driver_packages::Installed>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScannerBackend {
+    Reflecta,
+    Epson,
+}
+
 impl ScannerSelection {
+    pub fn capture_resolutions(&self) -> &'static [u32] {
+        match self.backend {
+            ScannerBackend::Reflecta => &[1250],
+            ScannerBackend::Epson => &[300, 150],
+        }
+    }
+
     pub fn connect(candidate: &ScannerCandidate) -> io::Result<Self> {
+        if candidate.usb_id == "04b8:0151" {
+            let _operation = DEVICE_OPERATIONS.claim(Some(&candidate.location))?;
+            let firmware = epson_v850::identify_at(&candidate.location)?;
+            return Ok(Self {
+                family: "Epson V800/V850 family",
+                location: candidate.location.clone(),
+                model: "Epson V850 / GT-X980".into(),
+                firmware,
+                capabilities: ScannerCapabilities {
+                    capture: true,
+                    frame_transport: false,
+                    fine_transport: false,
+                    manual_focus: false,
+                },
+                backend: ScannerBackend::Epson,
+                worker: None,
+            });
+        }
         if candidate.usb_id != "05e3:0144" {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -300,6 +369,7 @@ impl ScannerSelection {
                 fine_transport: true,
                 manual_focus: true,
             },
+            backend: ScannerBackend::Reflecta,
             worker: None,
         })
     }
@@ -331,18 +401,90 @@ impl ScannerSelection {
                 fine_transport: true,
                 manual_focus: true,
             },
+            backend: ScannerBackend::Reflecta,
             worker: Some(worker),
         })
     }
 
     pub fn scan(&self, path: &Path, focus: Option<u8>) -> io::Result<ExportReport> {
-        let output = prepare_output(path)?;
-        write_capture(&self.capture(focus)?, path, output)
+        self.scan_with_options(
+            path,
+            focus,
+            ScanOptions {
+                resolution_ppi: self.capture_resolutions()[0],
+                area: None,
+            },
+        )
     }
-    /// Acquires the verified optical profile and reduces the result in memory.
-    pub fn preview(&self, focus: Option<u8>) -> io::Result<RawFrame> {
+
+    pub fn scan_with_options(
+        &self,
+        path: &Path,
+        focus: Option<u8>,
+        options: ScanOptions,
+    ) -> io::Result<ExportReport> {
+        if !self.capture_resolutions().contains(&options.resolution_ppi) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Choose an optical resolution supported by this scanner profile.",
+            ));
+        }
+        let (width, height) = match self.backend {
+            ScannerBackend::Reflecta => (1775, 1196),
+            ScannerBackend::Epson => {
+                let area = if options.resolution_ppi == 150 {
+                    epson_v850::HOLDER_150PPI
+                } else {
+                    epson_v850::HOLDER_300PPI
+                };
+                (area.width, area.height)
+            }
+        };
+        let roi = options
+            .area
+            .map(|area| pixel_area(area, options.resolution_ppi, width, height))
+            .transpose()?;
+        let output = prepare_output(path)?;
+        if self.backend == ScannerBackend::Epson {
+            let frame = self.capture_epson(options.resolution_ppi)?;
+            let (frame, crop) = match roi {
+                Some(area) => {
+                    let crop = SourceCrop::new(area, &frame);
+                    (crop_frame(&frame, &crop.area)?, Some(crop))
+                }
+                None => (frame, None),
+            };
+            return write_staged_tiff(
+                &frame,
+                path,
+                FrameOrigin::NativeEpson {
+                    dpi: options.resolution_ppi,
+                },
+                crop,
+                output,
+            );
+        }
         let capture = self.capture(focus)?;
-        reduce_preview(&capture.frame)
+        match roi {
+            Some(area) => write_cropped_capture(&capture, area, path, output),
+            None => write_capture(&capture, path, output),
+        }
+    }
+    /// Acquires each scanner's verified preview profile.
+    pub fn preview(&self, focus: Option<u8>) -> io::Result<RawFrame> {
+        match self.backend {
+            ScannerBackend::Epson => self.capture_epson(150),
+            ScannerBackend::Reflecta => reduce_preview(&self.capture(focus)?.frame),
+        }
+    }
+
+    fn capture_epson(&self, resolution_ppi: u32) -> io::Result<RawFrame> {
+        let _operation = DEVICE_OPERATIONS.claim(Some(&self.location))?;
+        match resolution_ppi {
+            150 => epson_v850::capture_holder_150ppi(&self.location),
+            300 => epson_v850::capture_holder_300ppi(&self.location),
+            _ => Err(unsupported_scanner_operation()),
+        }
     }
     fn capture(&self, focus: Option<u8>) -> io::Result<reflecta_rps10m::acquisition::CurrentFrame> {
         let Some(worker) = &self.worker else {
@@ -355,6 +497,9 @@ impl ScannerSelection {
         }
     }
     pub fn focus(&self, position: Option<u8>) -> io::Result<FocusReport> {
+        if !self.capabilities.manual_focus {
+            return Err(unsupported_scanner_operation());
+        }
         let Some(worker) = &self.worker else {
             return focus_rps_at(Some(&self.location), position);
         };
@@ -363,7 +508,23 @@ impl ScannerSelection {
             _ => Err(unexpected_driver_reply()),
         }
     }
+    /// Read the film status without initializing or moving the film transport.
+    pub fn film_status(&self) -> io::Result<[u8; 8]> {
+        if !self.capabilities.frame_transport {
+            return Err(unsupported_scanner_operation());
+        }
+        let Some(worker) = &self.worker else {
+            return film_status_at(Some(&self.location));
+        };
+        match driver_call(worker, &self.location, DriverCommand::Status)?.0 {
+            DriverReply::Status { raw } => Ok(raw),
+            _ => Err(unexpected_driver_reply()),
+        }
+    }
     pub fn move_film(&self, direction: FilmDirection) -> io::Result<FilmMove> {
+        if !self.capabilities.frame_transport {
+            return Err(unsupported_scanner_operation());
+        }
         let Some(worker) = &self.worker else {
             return move_rps_at(Some(&self.location), direction);
         };
@@ -383,6 +544,9 @@ impl ScannerSelection {
         }
     }
     pub fn nudge(&self, direction: FilmDirection, steps: u8) -> io::Result<NudgeReport> {
+        if !self.capabilities.fine_transport {
+            return Err(unsupported_scanner_operation());
+        }
         let Some(worker) = &self.worker else {
             return nudge_rps_at(Some(&self.location), direction, steps);
         };
@@ -398,6 +562,40 @@ impl ScannerSelection {
             _ => Err(unexpected_driver_reply()),
         }
     }
+}
+
+fn unsupported_scanner_operation() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "This scanner profile does not support that operation.",
+    )
+}
+
+/// Acquire the confirmed holder crop on a specifically selected Epson scanner.
+pub fn scan_epson_v850_at(
+    location: Option<&str>,
+    path: &Path,
+    resolution_ppi: u32,
+) -> io::Result<ExportReport> {
+    let candidates: Vec<_> = scanner_candidates()?
+        .into_iter()
+        .filter(|candidate| candidate.usb_id == "04b8:0151")
+        .filter(|candidate| location.is_none_or(|location| candidate.location == location))
+        .collect();
+    let [candidate] = candidates.as_slice() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Select one attached Epson V850 by USB location.",
+        ));
+    };
+    ScannerSelection::connect(candidate)?.scan_with_options(
+        path,
+        None,
+        ScanOptions {
+            resolution_ppi,
+            area: None,
+        },
+    )
 }
 
 fn unexpected_driver_reply() -> io::Error {
@@ -494,6 +692,105 @@ fn write_capture(
             shading: capture.shading.as_ref(),
             focus: capture.focus.as_ref(),
         },
+        None,
+        output,
+    )
+}
+
+struct PixelArea {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+struct SourceCrop {
+    area: PixelArea,
+    width: u32,
+    height: u32,
+}
+
+impl SourceCrop {
+    fn new(area: PixelArea, source: &RawFrame) -> Self {
+        Self {
+            area,
+            width: source.width(),
+            height: source.height(),
+        }
+    }
+}
+
+fn pixel_area(area: ScanArea, ppi: u32, width: u32, height: u32) -> io::Result<PixelArea> {
+    let scale = |um: u128| um * u128::from(ppi);
+    let left = scale(u128::from(area.x_um)) / 25_400;
+    let top = scale(u128::from(area.y_um)) / 25_400;
+    let right = scale(u128::from(area.x_um) + u128::from(area.width_um)).div_ceil(25_400);
+    let bottom = scale(u128::from(area.y_um) + u128::from(area.height_um)).div_ceil(25_400);
+    if ppi == 0
+        || area.width_um == 0
+        || area.height_um == 0
+        || right > u128::from(width)
+        || bottom > u128::from(height)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose a nonempty scan area inside the film gate.",
+        ));
+    }
+    Ok(PixelArea {
+        x: left as usize,
+        y: top as usize,
+        width: (right - left) as usize,
+        height: (bottom - top) as usize,
+    })
+}
+
+fn crop_frame(frame: &RawFrame, area: &PixelArea) -> io::Result<RawFrame> {
+    let width = frame.width() as usize;
+    if area.x + area.width > width || area.y + area.height > frame.height() as usize {
+        return Err(io::Error::other(
+            "The scanner returned a different frame size.",
+        ));
+    }
+    let mut rgb = Vec::with_capacity(area.width * area.height * 3);
+    let mut ir = frame
+        .infrared_samples()
+        .map(|_| Vec::with_capacity(area.width * area.height));
+    for row in area.y..area.y + area.height {
+        let start = row * width + area.x;
+        let end = start + area.width;
+        rgb.extend_from_slice(&frame.samples()[start * 3..end * 3]);
+        if let (Some(output), Some(input)) = (ir.as_mut(), frame.infrared_samples()) {
+            output.extend_from_slice(&input[start..end]);
+        }
+    }
+    let cropped = RawFrame::new(area.width as u32, area.height as u32, rgb)?;
+    match ir {
+        Some(samples) => cropped.with_infrared(samples),
+        None => Ok(cropped),
+    }
+}
+
+fn write_cropped_capture(
+    capture: &reflecta_rps10m::acquisition::CurrentFrame,
+    area: PixelArea,
+    path: &Path,
+    output: tempfile::NamedTempFile,
+) -> io::Result<ExportReport> {
+    let frame = crop_frame(&capture.frame, &area)?;
+    let shading = capture.shading.as_ref().and_then(|shading| {
+        let columns = shading.columns().get(area.x..area.x + area.width)?;
+        ShadingCalibration::from_means(*shading.targets(), columns.to_vec())
+    });
+    write_staged_tiff(
+        &frame,
+        path,
+        FrameOrigin::NativeRps {
+            dpi: capture.dpi,
+            shading: shading.as_ref(),
+            focus: capture.focus.as_ref(),
+        },
+        Some(SourceCrop::new(area, &capture.frame)),
         output,
     )
 }
@@ -835,6 +1132,7 @@ fn next_infrared_image(decoder: &mut Decoder<File>, dimensions: (u32, u32)) -> i
 }
 
 const RPS_DESCRIPTION: &str = "Reflecta RPS 10M family, model 0x0048, firmware 1.70. Native SilverCraft USB capture at 1250 pixels per inch. Top-down scanner-native transmission RGB16, uncorrected by the host. No inversion or assigned color profile.";
+const EPSON_DESCRIPTION: &str = "Epson V850 / GT-X980, firmware 1.11. Native SilverCraft USB capture from the dry film holder. Top-down scanner-native transmission RGB16, uncorrected by the host.";
 
 // Private TIFF BYTE tag 65023. Format 1 starts with the magic and version below,
 // followed by little-endian binary64 RGB target means and one RGB mean triplet
@@ -872,6 +1170,7 @@ fn write_staged_tiff(
     frame: &RawFrame,
     path: &Path,
     origin: FrameOrigin<'_>,
+    crop: Option<SourceCrop>,
     mut file: tempfile::NamedTempFile,
 ) -> io::Result<ExportReport> {
     let (source, description, provenance) = match origin {
@@ -881,6 +1180,9 @@ fn write_staged_tiff(
             RPS_DESCRIPTION,
             Some(RPS_DESCRIPTION),
         ),
+        FrameOrigin::NativeEpson { .. } => {
+            ("epson-v850-usb", EPSON_DESCRIPTION, Some(EPSON_DESCRIPTION))
+        }
         FrameOrigin::ExternalRgb16Le => (
             "external-rgb16le",
             EXTERNAL_DESCRIPTION,
@@ -923,6 +1225,17 @@ fn write_staged_tiff(
         None => description.to_owned(),
     };
     let mut description = format!("{GENERATED_BY}\n{details}");
+    if let Some(SourceCrop {
+        area,
+        width,
+        height,
+    }) = crop
+    {
+        description.push_str(&format!(
+            "\nSource crop in pixels at X {}, Y {}, width {}, height {}. Origin at the top left of the {width} x {height} acquired raster, X right and Y down.",
+            area.x, area.y, area.width, area.height,
+        ));
+    }
     let infrared = frame.infrared_samples();
     if infrared.is_some() {
         if packed_plane_size(frame.width(), frame.height(), 4).is_none() {
@@ -942,9 +1255,14 @@ fn write_staged_tiff(
         _ => None,
     };
     let (unit, resolution) = match origin {
-        FrameOrigin::NativeRps { dpi, .. } => (2, dpi),
+        FrameOrigin::NativeRps { dpi, .. } | FrameOrigin::NativeEpson { dpi } => (2, dpi),
         _ => (1, 1),
     };
+    let physical_size = (unit == 2).then(|| PhysicalSize {
+        resolution_ppi: resolution,
+        width_mm: f64::from(frame.width()) * 25.4 / f64::from(resolution),
+        height_mm: f64::from(frame.height()) * 25.4 / f64::from(resolution),
+    });
     {
         let mut writer = TiffEncoder::new(file.as_file_mut()).map_err(io::Error::other)?;
         let mut image = writer
@@ -1000,9 +1318,11 @@ fn write_staged_tiff(
     {
         return Err(tiff_readback_mismatch());
     }
+    verify_geometry(&mut decoder, unit, resolution)?;
     verify_tiff_samples(&mut decoder, frame.samples())?;
     if let Some(samples) = infrared {
         next_infrared_image(&mut decoder, dimensions)?;
+        verify_geometry(&mut decoder, unit, resolution)?;
         verify_tiff_samples(&mut decoder, samples)?;
     }
     // Close the reader before publication, including on Windows.
@@ -1013,11 +1333,33 @@ fn write_staged_tiff(
         provenance,
         width: frame.width(),
         height: frame.height(),
+        physical_size,
         bits_per_channel: 16,
         verified_rgb_samples: frame.samples().len(),
         verified_ir_samples: infrared.map(<[u16]>::len),
         focus,
     })
+}
+
+fn verify_geometry(decoder: &mut Decoder<File>, unit: u16, resolution: u32) -> io::Result<()> {
+    use tiff::decoder::ifd::Value;
+
+    if decoder
+        .get_tag_unsigned::<u16>(Tag::ResolutionUnit)
+        .map_err(io::Error::other)?
+        != unit
+    {
+        return Err(tiff_readback_mismatch());
+    }
+    for tag in [Tag::XResolution, Tag::YResolution] {
+        if !matches!(
+            decoder.get_tag(tag).map_err(io::Error::other)?,
+            Value::Rational(n, 1) if n == resolution
+        ) {
+            return Err(tiff_readback_mismatch());
+        }
+    }
+    Ok(())
 }
 
 fn write_geometry<W: Write + Seek, K: TiffKind>(
@@ -1137,12 +1479,8 @@ mod tests {
                 .iter()
                 .all(|candidate| !candidate.capture_available)
         );
-        assert!(!epson.capture_requires_identification);
+        assert!(epson.capture_requires_identification);
         assert!(reflecta.capture_requires_identification);
-        assert_eq!(
-            ScannerSelection::connect(epson).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
     }
 
     #[test]
@@ -1279,7 +1617,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.provenance, Some(RPS_DESCRIPTION));
+        let geometry = report.physical_size.unwrap();
+        assert_eq!(geometry.resolution_ppi, 1250);
+        assert!((geometry.width_mm - 0.04064).abs() < 1e-8);
+        assert!((geometry.height_mm - 0.02032).abs() < 1e-8);
         let mut independent = Decoder::new(File::open(&path).unwrap()).unwrap();
+        verify_geometry(&mut independent, 2, 1250).unwrap();
         assert_eq!(
             independent
                 .get_tag_ascii_string(Tag::ImageDescription)
@@ -1294,6 +1637,46 @@ mod tests {
             (frame.clone(), Some(shading)),
         );
         assert_eq!(open_rgb16_tiff(&path).unwrap(), frame);
+    }
+
+    #[test]
+    fn scan_crop_preserves_registered_rgb_and_ir_samples() {
+        let frame = RawFrame::new(4, 3, (0..36).collect())
+            .unwrap()
+            .with_infrared((100..112).collect())
+            .unwrap();
+        let mut area = ScanArea {
+            x_um: 100,
+            y_um: 100,
+            width_um: 200,
+            height_um: 100,
+        };
+        let crop = pixel_area(area, 254, 4, 3).unwrap();
+        let output = crop_frame(&frame, &crop).unwrap();
+        assert_eq!((output.width(), output.height()), (2, 1));
+        assert_eq!(output.samples(), &[15, 16, 17, 18, 19, 20]);
+        assert_eq!(output.infrared_samples(), Some([105, 106].as_slice()));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("synthetic-crop.tiff");
+        write_staged_tiff(
+            &output,
+            &path,
+            FrameOrigin::SyntheticReplay,
+            Some(SourceCrop::new(crop, &frame)),
+            prepare_output(&path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(open_rgb16_tiff(&path).unwrap(), output);
+        let mut decoder = Decoder::new(File::open(&path).unwrap()).unwrap();
+        let description = decoder.get_tag_ascii_string(Tag::ImageDescription).unwrap();
+        assert_eq!(
+            description,
+            format!(
+                "{GENERATED_BY}\n{REPLAY_DESCRIPTION}\nSource crop in pixels at X 1, Y 1, width 2, height 1. Origin at the top left of the 4 x 3 acquired raster, X right and Y down.\n{INFRARED_LINK}"
+            ),
+        );
+        area.width_um = 301;
+        assert!(pixel_area(area, 254, 4, 3).is_err());
     }
 
     #[test]

@@ -24,6 +24,8 @@ The matrix creates macOS DMGs with an Applications link, per-user NSIS Windows i
 
 In the standalone reflecta driver repository, push a `vX.Y.Z` tag that matches the driver's Cargo version. Dispatch **Native scanner workers** on that tag with `publish_release=true`. The workflow builds all six workers and verifies their checksums before publishing. SilverCraft v0.1.1 continues to use its original release feed. [reflecta RPS 10M releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases)
 
+If a published worker is faulty, withdraw its release to prevent new installs after clients refresh. Publish a verified copy of the last known-good source under a higher patch version using the same workflow. Ask affected users to update the driver and reopen the affected scanner tabs so they use the corrected worker. Existing tabs retain the worker they already opened. The package manager verifies the selected release asset's digest, version, and protocol. Workflow review and publication remain maintainer responsibilities.
+
 ## Review and merge
 
 Open a pull request against `main`. GitHub requests the maintainer through `CODEOWNERS`. The maintainer merges after **Rust checks** passes and review conversations are resolved. CodeRabbit provides review feedback. When it does not start automatically, comment `@coderabbitai review` on the pull request.
@@ -63,7 +65,9 @@ Confirm the runner is **Idle** in the repository settings. For persistent operat
 
 ## Code review
 
-The repository configuration enables US English CodeRabbit reviews on ready pull requests. The organization installs the GitHub App with access to the SilverCraft repository. Verify the integration on a regular pull request. CodeRabbit offers free hosted reviews for public repositories under its open-source plan. [GitHub App](https://github.com/apps/coderabbitai) · [CodeRabbit pricing and open-source eligibility](https://www.coderabbit.ai/pricing)
+The repository configuration enables US English CodeRabbit reviews on draft and ready pull requests. The organization installs the GitHub App with access to the SilverCraft repository. Verify a completed review on the pull request's current head commit before merging. Look for CodeRabbit's submitted review or its check marked **Finished**. A skipped or rate-limited review can still create a check run. CodeRabbit offers free hosted reviews for public repositories under its open-source plan. [GitHub App](https://github.com/apps/coderabbitai) · [CodeRabbit pricing and open-source eligibility](https://www.coderabbit.ai/pricing)
+
+Use the **Fix comments** action to let CodeRabbit address review findings on a pull request. `@coderabbitai fix comments stacked pr` requests a separate follow-up pull request where the repository's plan supports it. Review the resulting changes and CI before merging. Unattended Triage repair uses Coding Agent access and agent credits. [Fix comments](https://docs.coderabbit.ai/finishing-touches/autofix) · [Coding Agent billing](https://docs.coderabbit.ai/code/access-and-billing#free-turns)
 
 When repository rules are available, configure the default branch to require **Rust checks** and resolved review conversations. The maintainer makes the merge decision. Dependabot groups compatible Cargo updates monthly and separately checks action revisions. Each ecosystem can open one update pull request at a time.
 

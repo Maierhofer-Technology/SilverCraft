@@ -15,6 +15,10 @@ pub(super) struct FolderSettings {
     pub next_number: u32,
     pub manual_focus: Option<u8>,
     pub fine_position_steps: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_ppi: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_area: Option<silvercraft::ScanArea>,
 }
 
 impl Default for FolderSettings {
@@ -25,6 +29,8 @@ impl Default for FolderSettings {
             next_number: 1,
             manual_focus: None,
             fine_position_steps: 1,
+            resolution_ppi: None,
+            scan_area: None,
         }
     }
 }

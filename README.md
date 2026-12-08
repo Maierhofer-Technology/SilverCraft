@@ -18,19 +18,19 @@ SilverCraft brings older film and slide scanners back into a modern workflow. It
 
 Verify packages with the release's `SHA256SUMS`. SilverCraft checks for a newer stable app release at startup when enabled in Settings. Use **File → Search for Updates…** to check manually. On macOS, the app verifies the new bundle, replaces a writable installed copy, and relaunches. Windows and Linux use their verified platform installers.
 
-Use **Scanner drivers…** in SilverCraft to install or update the worker for your platform. Each worker has its own release schedule. [reflecta RPS 10M driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) · [Epson V850 driver releases](https://github.com/Maierhofer-Technology/epson-v850/releases)
+Use **Scanner drivers…** in SilverCraft to find your model. **Description** opens the selected driver's README. **Refresh catalog** retrieves new listings independently of app updates and uses the last available list offline. **Check for driver updates** looks for compatible packages from each worker's release feed. [reflecta RPS 10M driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) · [Epson V850 driver releases](https://github.com/Maierhofer-Technology/epson-v850/releases)
 
 | Scanner | Current support |
 | --- | --- |
 | reflecta RPS 10M | Firmware 1.70 was tested on an Intel Mac at 1250 ppi, including RGB16 capture, film transport, fine positioning, and manual focus. |
-| Epson Perfection V850 Pro | USB family discovery and a downloadable offline planning worker for reflective crops, film holders, and the optional fluid mount. Native image acquisition is pending. |
+| Epson Perfection V850 Pro | Native USB RGB16 capture of the measured dry-holder area at 150 and 300 ppi on firmware 1.11. The downloadable planning worker also covers reflective crops and the optional fluid mount. Native infrared acquisition requires further bench evidence. |
 | Other models | Open a scanner observation to help investigate support. |
 
 ## Scan and organize a roll
 
 1. On **Choose a scanner**, click **Refresh USB** and select the unit by USB location. Use **Scanner drivers…** to install the reflecta RPS 10M worker. Search by model, short name, or USB ID. Driver updates are separate from app updates. Press **Command+T** on macOS or **Ctrl+T** on Windows and Linux to start another scanner session. Each tab keeps its own scanner, controls, and project folder.
-2. In **Position & focus**, align the film gate, set focus, and make a **Preview scan**. The first release draws a reduced in-memory preview from the verified 1250 ppi optical profile.
-3. In **Capture**, set a project folder, filename prefix, and next number. For example, a prefix of `2026-08 Verona Leica M2 FP4` yields `2026-08 Verona Leica M2 FP4 - 001.tiff`. **Scan frame** writes and verifies the current frame at full captured resolution. **Save folder settings** saves these settings, manual focus, and the fine-positioning step count in `SilverCraft.toml`.
+2. In **Position & focus**, align the film, set focus where supported, and make a **Preview scan**. The Epson scans at 150 ppi for previews. The reflecta displays a reduced preview of its 1250 ppi capture.
+3. In **Capture**, set a project folder, filename prefix, and next number. For example, a prefix of `2026-08 Verona Leica M2 FP4` yields `2026-08 Verona Leica M2 FP4 - 001.tiff`. Choose a supported optical resolution and, optionally, a crop within the captured region in millimeters. **Scan frame** saves the original samples in that area and verifies the TIFF. **Scan series…** on the reflecta starts at a manually aligned full frame and advances between scans. **Save folder settings** writes the capture settings, manual focus, and fine-positioning step count to `SilverCraft.toml`.
 4. In **Inspect**, use ↑ and ↓ to step through SilverCraft-generated `.tiff` files in the folder. **Density** reads relative RGB optical density over the original transmission samples. **Edit frames…** assigns an estimated analog capture date, renames or numbers one or all project frames, and can increment a complete timestamp by a fixed interval.
 5. In **Export**, save a DNG for development. The DNG preserves RGB16 sample values and uses a generic color interpretation for uncalibrated scans. The archive TIFF retains the separate infrared plane. **Open Folder** lets you review a folder offline. **Open TIFFs…** opens individual RGB16 files, including legacy `.tif` scans.
 
