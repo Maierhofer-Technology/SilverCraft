@@ -32,11 +32,13 @@ pub fn list_usb_devices() -> io::Result<Vec<UsbDevice>> {
 /// A row-major, top-to-bottom RGB scan with one native-value u16 per channel.
 /// The first three samples are the upper-left pixel in red, green, blue order.
 /// Polarity and scanner-native channel values are preserved.
+/// An optional separate infrared plane uses the same dimensions and pixel grid.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawFrame {
     width: u32,
     height: u32,
     samples: Vec<u16>,
+    infrared: Option<Vec<u16>>,
 }
 
 fn sample_count(width: u32, height: u32) -> io::Result<usize> {
@@ -61,6 +63,7 @@ impl RawFrame {
             width,
             height,
             samples,
+            infrared: None,
         })
     }
 
@@ -85,7 +88,21 @@ impl RawFrame {
             width,
             height,
             samples,
+            infrared: None,
         })
+    }
+
+    /// Attaches one native-value sample per pixel from a registered infrared plane.
+    /// The caller establishes alignment, with the upper-left sample first.
+    pub fn with_infrared(mut self, samples: Vec<u16>) -> io::Result<Self> {
+        if samples.len() != self.samples.len() / 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Infrared sample count mismatch",
+            ));
+        }
+        self.infrared = Some(samples);
+        Ok(self)
     }
 
     pub fn width(&self) -> u32 {
@@ -96,6 +113,10 @@ impl RawFrame {
     }
     pub fn samples(&self) -> &[u16] {
         &self.samples
+    }
+
+    pub fn infrared_samples(&self) -> Option<&[u16]> {
+        self.infrared.as_deref()
     }
 }
 
@@ -136,6 +157,7 @@ pub fn replay_frame() -> RawFrame {
         width: WIDTH,
         height: HEIGHT,
         samples,
+        infrared: None,
     }
 }
 
@@ -160,6 +182,17 @@ mod tests {
         assert!(RawFrame::new(u32::MAX, u32::MAX, vec![]).is_err());
         assert!(RawFrame::from_le_rgb16(1, 1, &[1; 5]).is_err());
         assert!(RawFrame::from_le_rgb16(1, 1, &[1; 7]).is_err());
+        let frame = RawFrame::new(1, 2, vec![1; 6]).unwrap();
+        assert!(frame.infrared_samples().is_none());
+        assert!(frame.clone().with_infrared(vec![1]).is_err());
+        assert!(frame.clone().with_infrared(vec![1; 3]).is_err());
+        assert_eq!(
+            frame
+                .with_infrared(vec![1, u16::MAX])
+                .unwrap()
+                .infrared_samples(),
+            Some([1, u16::MAX].as_slice()),
+        );
     }
 
     #[test]
