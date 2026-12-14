@@ -203,10 +203,13 @@ impl Panel {
 
 fn output_dialog(path: &Path, suffix: &str, title: &str) -> Option<PathBuf> {
     let name = path.file_stem()?.to_string_lossy();
-    let mut output = rfd::FileDialog::new()
+    let mut dialog = rfd::FileDialog::new()
         .set_title(title)
-        .add_filter("16-bit TIFF", &["tiff", "tif"])
-        .set_directory(path.parent()?)
+        .add_filter("16-bit TIFF", &["tiff", "tif"]);
+    if let Some(folder) = super::dialog_directory(path.parent()) {
+        dialog = dialog.set_directory(folder);
+    }
+    let mut output = dialog
         .set_file_name(format!("{name}-{suffix}.tiff"))
         .save_file()?;
     if output.extension().is_none() {
@@ -329,9 +332,13 @@ impl Workspace {
     }
 
     fn pair_ir(&mut self, ctx: &egui::Context, embedded: bool) {
+        if self.operation.is_some() {
+            return;
+        }
         let Some(path) = self.selected_path().map(Path::to_owned) else {
             return;
         };
+        let displayed = Arc::clone(&self.frame);
         let ir = if embedded {
             path.clone()
         } else {
@@ -344,11 +351,12 @@ impl Workspace {
             };
             file
         };
+        // Keep both dialogs modal so the selected frame cannot change between them.
         let Some(output) = output_dialog(&path, "rgbi", "Save a new RGB + IR archive") else {
             return;
         };
         self.start_operation(ctx, "Verifying the RGB and infrared planes…", move || {
-            repair_io::pair_infrared(&path, &ir, &output)?;
+            repair_io::pair_infrared_checked(&path, &ir, &output, &displayed)?;
             Ok(Operation::Paired(output))
         });
     }

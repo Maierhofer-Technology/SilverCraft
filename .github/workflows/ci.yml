@@ -24,9 +24,35 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - uses: ./.github/actions/setup-rust
         with:
           target: x86_64-unknown-linux-gnu
       - uses: ./.github/actions/check-workspaces
         with:
           lint: "true"
+      - name: Smoke-test the Zenity folder chooser after dialog changes
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          # Compare the PR merge commit with its base. Reuse the binary test build.
+          deps=$(git diff -U1 HEAD^1 HEAD -- Cargo.toml Cargo.lock)
+          dialogs=$(git diff -U12 HEAD^1 HEAD -- src/desktop.rs src/desktop/retouch.rs .github/workflows/ci.yml)
+          grep -Eiq 'rfd|zenity|dialog_directory|check_directory|choose_project|output_dialog|ShowDialog' <<< "$deps$dialogs" || exit 0
+          sudo apt-get install -y --no-install-recommends xvfb xauth zenity xdotool
+          # Disable the portal for this test only and keep all input on a private X display.
+          timeout --kill-after=5s 45s xvfb-run -a bash -euo pipefail <<'SMOKE'
+          export DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null GDK_BACKEND=x11 GSETTINGS_BACKEND=memory GSK_RENDERER=cairo
+          (
+            window=$(timeout 25s xdotool search --sync --onlyvisible --limit 1 --class '[Zz]enity')
+            pid=$(xdotool getwindowpid "$window")
+            grep -zFxq -- '--directory' "/proc/$pid/cmdline"
+            xdotool windowfocus --sync "$window"
+            xdotool key Escape
+          ) &
+          closer=$!
+          SILVERCRAFT_ZENITY_SMOKE=1 cargo test --offline --locked --bin silvercraft -- \
+            --ignored --exact desktop::tests::zenity_cancels_with_a_removed_project
+          wait "$closer"
+          SMOKE

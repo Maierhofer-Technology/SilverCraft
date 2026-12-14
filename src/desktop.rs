@@ -31,7 +31,47 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
+    thread::JoinHandle,
+    time::Duration,
 };
+
+// Zenity starts in the requested directory. Probe the hint off the UI
+// thread because even a metadata lookup can hang on a disconnected mount.
+// Bound the wait immediately before opening the modal. Never queue a chooser
+// across tab switches, frame renames, refreshes or a window close.
+fn dialog_directory(path: Option<&Path>) -> Option<&Path> {
+    static PROBE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+    check_directory(path?, &PROBE, Duration::from_millis(100), Path::is_dir)
+}
+
+fn check_directory<'a>(
+    path: &'a Path,
+    probe: &Mutex<Option<JoinHandle<()>>>,
+    timeout: Duration,
+    check: impl FnOnce(&Path) -> bool + Send + 'static,
+) -> Option<&'a Path> {
+    // At most one outstanding lookup across all tabs. If a probe times out,
+    // leave its handle here and skip further lookups until the OS returns.
+    let mut pending = probe.try_lock().ok()?;
+    if pending.as_ref().is_some_and(|job| !job.is_finished()) {
+        return None;
+    }
+    let folder = path.to_owned();
+    let (send, receive) = mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("dialog-directory".into())
+        .spawn(move || {
+            let _ = send.send(check(&folder));
+        })
+        .ok()?;
+    match receive.recv_timeout(timeout) {
+        Ok(valid) => valid.then_some(path),
+        Err(_) => {
+            *pending = Some(worker);
+            None
+        }
+    }
+}
 
 enum Operation {
     Saved {
@@ -612,7 +652,7 @@ impl Workspace {
             return;
         }
         let mut dialog = rfd::FileDialog::new().set_title("Choose a scan folder");
-        if let Some(folder) = &self.folder {
+        if let Some(folder) = dialog_directory(self.folder.as_deref()) {
             dialog = dialog.set_directory(folder);
         }
         if let Some(folder) = dialog.pick_folder() {
@@ -2531,6 +2571,87 @@ fn frame_index(count: usize, current: Option<usize>, forward: bool) -> Option<us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialogs_ignore_missing_folders_and_regular_files() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("roll");
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(dialog_directory(Some(&folder)), Some(folder.as_path()));
+        std::fs::remove_dir(&folder).unwrap();
+        assert!(dialog_directory(Some(&folder)).is_none());
+        std::fs::write(&folder, b"synthetic").unwrap();
+        assert!(dialog_directory(Some(&folder)).is_none());
+        assert!(dialog_directory(None).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "Run explicitly under Xvfb with Zenity and an external Escape key"]
+    fn zenity_cancels_with_a_removed_project() {
+        assert_eq!(
+            std::env::var("SILVERCRAFT_ZENITY_SMOKE").as_deref(),
+            Ok("1")
+        );
+        let ctx = egui::Context::default();
+        let mut tab = Workspace::new(&ctx, settings::Preferences::default());
+        let project = tempfile::tempdir().unwrap();
+        let missing = project.path().to_owned();
+        tab.folder = Some(missing.clone());
+        project.close().unwrap();
+        tab.status = "Ready".into();
+
+        // Exercise the real chooser without launching the desktop or discovery.
+        // CI independently verifies that the folder dialog became visible.
+        tab.choose_project(&ctx);
+        assert!(tab.operation.is_none());
+        assert_eq!(tab.folder.as_ref(), Some(&missing));
+        assert_eq!(tab.status, "Ready");
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn stalled_dialog_probe_falls_back_without_queueing_more_lookups() {
+        let slot = Mutex::new(None);
+        let folder = Path::new("synthetic-share");
+        let (release, blocked) = mpsc::channel();
+        let (started, running) = mpsc::channel();
+        let limit = Duration::from_secs(5);
+        let ui = std::thread::current().id();
+        let hint = check_directory(folder, &slot, Duration::ZERO, move |_| {
+            started.send(std::thread::current().id()).unwrap();
+            blocked.recv_timeout(limit).unwrap();
+            true
+        });
+        assert!(hint.is_none());
+        assert_ne!(running.recv_timeout(limit).unwrap(), ui);
+
+        let (attempted, attempts) = mpsc::channel();
+        for _ in 0..8 {
+            let attempted = attempted.clone();
+            assert!(
+                check_directory(folder, &slot, limit, move |_| {
+                    attempted.send(()).unwrap();
+                    true
+                })
+                .is_none()
+            );
+        }
+        drop(attempted);
+        assert!(matches!(
+            attempts.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+
+        // A late success must never become another dialog's starting folder.
+        release.send(()).unwrap();
+        slot.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(check_directory(folder, &slot, limit, |_| false).is_none());
+        assert_eq!(
+            check_directory(folder, &slot, limit, |_| true),
+            Some(folder)
+        );
+    }
 
     #[test]
     fn gate_notices_distinguish_mounted_empty_and_unrecognized_media_from_the_holder() {
