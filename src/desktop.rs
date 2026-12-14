@@ -71,10 +71,17 @@ fn check_directory<'a>(
     }
 }
 
-type ShowDialog = Box<dyn FnOnce(&mut Workspace, &egui::Context) + Send>;
+type ShowDialog = Box<dyn FnOnce(&mut Workspace, &egui::Context, Option<&Path>) + Send>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogState {
+    Idle,
+    Checking,
+    Deferred,
+}
 
 enum Operation {
-    ShowDialog(ShowDialog),
+    ShowDialog(Option<PathBuf>, ShowDialog),
     Saved {
         path: PathBuf,
         focus: Option<ScanFocusReport>,
@@ -407,7 +414,7 @@ struct Workspace {
     loose_files: Vec<PathBuf>,
     source: FrameSource,
     operation: Option<Receiver<io::Result<Operation>>>,
-    opening_dialog: bool,
+    dialog: DialogState,
     series: Option<Arc<series::Control>>,
     series_setup: Option<series::Setup>,
     capture_infrared: bool,
@@ -496,6 +503,14 @@ impl SilverCraft {
         self.tabs[self.active].refresh_scanners(ctx);
     }
 
+    fn refresh_active_project(&mut self) {
+        // Another tab can use the same disconnected volume. Avoid listing it
+        // synchronously during a pending folder check, even on a tab switch.
+        if self.tabs.iter().all(|tab| tab.dialog == DialogState::Idle) {
+            self.tabs[self.active].refresh_project();
+        }
+    }
+
     fn close_tab(&mut self, ctx: &egui::Context) {
         if self.tabs[self.active].operation.is_some() {
             return;
@@ -505,7 +520,7 @@ impl SilverCraft {
             self.new_tab(ctx);
         } else {
             self.active = self.active.min(self.tabs.len() - 1);
-            self.tabs[self.active].refresh_project();
+            self.refresh_active_project();
         }
     }
 }
@@ -521,7 +536,7 @@ impl Workspace {
             loose_files: Vec::new(),
             source: FrameSource::Empty,
             operation: None,
-            opening_dialog: false,
+            dialog: DialogState::Idle,
             series: None,
             series_setup: None,
             capture_infrared: false,
@@ -646,7 +661,7 @@ impl Workspace {
     fn refresh_project(&mut self) {
         // Returning to a tab must not synchronously probe the same potentially
         // disconnected folder its chooser is about to replace.
-        if self.opening_dialog {
+        if self.dialog != DialogState::Idle {
             return;
         }
         if let Some(folder) = &self.folder {
@@ -673,12 +688,10 @@ impl Workspace {
         // Only the background operation waits for the probe. Return the
         // native dialog to the UI thread, preserving the status on cancel.
         let status = self.status.clone();
-        self.opening_dialog = true;
+        self.dialog = DialogState::Checking;
         self.start_operation(ctx, &status, move || {
             let folder = dialog_directory(Some(&hint)).map(Path::to_owned);
-            Ok(Operation::ShowDialog(Box::new(move |tab, ctx| {
-                show(tab, ctx, folder.as_deref());
-            })))
+            Ok(Operation::ShowDialog(folder, Box::new(show)))
         });
     }
 
@@ -785,9 +798,11 @@ impl Workspace {
     fn poll_tab(&mut self, ctx: &egui::Context, visible: bool) {
         // Keep the result in its originating tab's channel until the user
         // returns. Background scans and saves must still deliver their results.
-        if visible || !self.opening_dialog {
-            self.poll_operation(ctx);
+        if !visible && self.dialog != DialogState::Idle {
+            self.dialog = DialogState::Deferred;
+            return;
         }
+        self.poll_operation(ctx);
     }
 
     fn poll_operation(&mut self, ctx: &egui::Context) {
@@ -798,9 +813,18 @@ impl Workspace {
             Ok(result) => result,
         };
         self.operation = None;
-        self.opening_dialog = false;
+        let dialog = std::mem::replace(&mut self.dialog, DialogState::Idle);
         match result {
-            Ok(Operation::ShowDialog(show)) => show(self, ctx),
+            Ok(Operation::ShowDialog(folder, show)) => {
+                // A volume can disappear while this tab is hidden. Drop the
+                // stale hint for all choosers without blocking the UI again.
+                let hint = if dialog == DialogState::Checking {
+                    folder.as_deref()
+                } else {
+                    None
+                };
+                show(self, ctx, hint);
+            }
             Ok(Operation::RepairReady(result)) => {
                 self.apply_repair(ctx, *result);
             }
@@ -1613,7 +1637,7 @@ impl SilverCraft {
         });
         if picked != self.active {
             self.active = picked;
-            self.tabs[self.active].refresh_project();
+            self.refresh_active_project();
         }
     }
 }
@@ -2569,14 +2593,15 @@ impl Workspace {
 impl eframe::App for SilverCraft {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.packages.poll();
+        let closing = ui.ctx().input(|input| input.viewport().close_requested());
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            tab.poll_tab(ui.ctx(), index == self.active);
+            tab.poll_tab(ui.ctx(), !closing && index == self.active);
         }
-        if ui.ctx().input(|input| input.viewport().close_requested())
+        if closing
             && self
                 .tabs
                 .iter()
-                .any(|tab| tab.operation.is_some() && !tab.opening_dialog)
+                .any(|tab| tab.operation.is_some() && tab.dialog == DialogState::Idle)
         {
             self.tabs[self.active].status =
                 "An operation is still running. Wait for it to finish before closing SilverCraft."
@@ -2712,13 +2737,22 @@ mod tests {
         let mut other = Workspace::new(&ctx, settings::Preferences::default());
         let (send, receive) = mpsc::channel();
         origin.operation = Some(receive);
-        origin.opening_dialog = true;
-        let dialog = Operation::ShowDialog(Box::new(|tab, _| {
-            assert!(!tab.opening_dialog);
-            tab.folder = Some(PathBuf::from("chosen"));
-        }));
+        origin.dialog = DialogState::Checking;
+        let volume = tempfile::tempdir().unwrap();
+        let dialog = Operation::ShowDialog(
+            Some(volume.path().to_owned()),
+            Box::new(|tab, _, hint| {
+                assert!(
+                    hint.is_none(),
+                    "must not pass a hint checked before the tab was hidden"
+                );
+                assert!(tab.dialog == DialogState::Idle);
+                tab.folder = Some(PathBuf::from("chosen"));
+            }),
+        );
         assert!(send.send(Ok(dialog)).is_ok());
         origin.poll_tab(&ctx, false);
+        volume.close().unwrap();
         other.poll_tab(&ctx, true);
         assert!(origin.operation.is_some());
         assert!(origin.folder.is_none() && other.folder.is_none());
