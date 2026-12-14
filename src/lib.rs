@@ -557,7 +557,10 @@ impl ScannerSelection {
         }
         let location = &candidate.location;
         let controls = Controls::query(&worker)?;
-        let infrared_profile = recipes::infrared_profile(&worker)?;
+        // IR is a separate optional profile. The RGB controls and device
+        // identity must still pass their own verification. An unrecognized
+        // IR response disables IR for this session, never a fallback scan.
+        let infrared_profile = recipes::infrared_profile(&worker).unwrap_or_default();
         let (backend, model, firmware) = match worker.driver {
             Driver::EpsonV850 => {
                 let firmware = identify_when_ready(|| {

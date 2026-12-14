@@ -50,6 +50,14 @@ esac
 "#;
 
 fn synthetic_scanner(root: &Path, location: &str) -> ScannerSelection {
+    connect_with_profile(
+        root,
+        location,
+        &serde_json::to_vec(&controls::infrared_capabilities()).unwrap(),
+    )
+}
+
+fn connect_with_profile(root: &Path, location: &str, profile: &[u8]) -> ScannerSelection {
     let driver = Driver::ReflectaRps10m;
     let source = root.join("silvercraft-reflecta-rps10m");
     fs::write(&source, WORKER).unwrap();
@@ -58,11 +66,7 @@ fn synthetic_scanner(root: &Path, location: &str) -> ScannerSelection {
         serde_json::to_vec(&controls::capabilities()).unwrap(),
     )
     .unwrap();
-    fs::write(
-        root.join("infrared.json"),
-        serde_json::to_vec(&controls::infrared_capabilities()).unwrap(),
-    )
-    .unwrap();
+    fs::write(root.join("infrared.json"), profile).unwrap();
     let mut sha256 = String::new();
     for byte in Sha256::digest(WORKER.as_bytes()) {
         write!(sha256, "{byte:02x}").unwrap();
@@ -249,5 +253,23 @@ fn two_infrared_frames_require_a_verified_first_archive_before_the_only_advance(
             assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
             assert!(!second.exists());
         }
+    }
+}
+
+#[test]
+fn unknown_ir_controls_preserve_rgb_but_never_downgrade_an_ir_request() {
+    for profile in [b"".as_slice(), br#"{"future":true}"#] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let scanner = connect_with_profile(root, "synthetic:9", profile);
+        assert!(scanner.supports_series());
+        assert!(!scanner.supports_infrared());
+        let rgb = scanner.recipe(ScanOptions::default(), None).unwrap();
+        assert!(!rgb.native_infrared());
+        let control = Control::new(Some(2));
+        let error = scan_strip(&scanner, plan(root), &control, || {}).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(commands(root), ["identify"]);
+        assert_eq!(control.completed(), 0);
     }
 }
