@@ -1,0 +1,39 @@
+name: Verify the Epson worker
+description: Check the native worker and the host-only library against a fixed scanner interface.
+inputs:
+  target:
+    description: Rust host triple for this native runner
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: Maierhofer-Technology/SilverCraft
+        ref: 2bdc67bddb183ddad46715761dfd1b0b97037013 # scanner-interface 0.1.0
+        sparse-checkout: drivers/scanner-interface
+        path: silvercraft
+        persist-credentials: false
+    - name: Install Rust and prepare the sibling crate
+      shell: bash
+      env:
+        NATIVE_TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        cp -R silvercraft/drivers/scanner-interface scanner-interface
+        toolchain="1.99.1-$NATIVE_TARGET"
+        rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy
+        echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+    - name: Check formatting, both feature sets and all offline capture presets
+      shell: bash
+      working-directory: epson-v850
+      env:
+        CARGO_INCREMENTAL: 0
+        CARGO_PROFILE_DEV_DEBUG: 0
+      run: |
+        set -euo pipefail
+        cargo fmt --all -- --check
+        cargo clippy --locked --all-targets -- -D warnings
+        cargo test --locked --all-targets
+        cargo clippy --locked --no-default-features --all-targets -- -D warnings
+        cargo test --locked --no-default-features --all-targets

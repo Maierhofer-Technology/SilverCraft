@@ -1,5 +1,7 @@
 # Epson Perfection V850 Pro
 
+[![CI](https://github.com/Maierhofer-Technology/epson-v850/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Maierhofer-Technology/epson-v850/actions/workflows/ci.yml)
+
 This Rust backend discovers candidates for the Epson Perfection V800, V850 Pro, and GT-X980 family and validates offline scan plans for the V850 Pro. The family shares USB ID `04b8:0151`. Native acquisition requires the measured GT-X980 identity, firmware, USB descriptors, and a listed RGB16 dry-holder or reflective print profile. [SANE hardware catalog](https://www.sane-project.org/sane-mfgs.html)
 
 ## Install with SilverCraft
@@ -8,15 +10,27 @@ Open **Settings → Drivers** in SilverCraft, install or update the Epson packag
 
 Select **Film holder** to capture the standard area or a high-resolution center crop. Select **Paper photo** for a 300 ppi print on the glass. Check the [field sizes and resolution choices](#verified-capture-controls) before starting. Native infrared capture remains unverified.
 
-The default `device` feature builds the worker and its native USB implementation. Set `default-features = false` in the host dependency to use device matching, offline planning, holder geometry and the wire types. Place the shared crate in a sibling directory named `scanner-interface`. The following checks use synthetic data and offline planning.
+## Check the driver without a scanner
+
+[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main` on Ubuntu x86-64 with read-only repository access. The [shared checks](.github/actions/verify/action.yml) install Rust 1.99.1, verify formatting and run Clippy with warnings denied and the locked tests with and without `device`. The [offline worker tests](tests/offline_worker.rs) run the executable and parse its JSON. They check all eight dry-holder presets and the print preset, including geometry and transfer block sizes. A synthetic infrared plan must still report capture as unverified. These checks require no USB device.
+
+The default `device` feature builds the worker and its native USB implementation. Set `default-features = false` in the host dependency to use device matching, offline planning, holder geometry and the wire types. For a matching local setup, place [the pinned scanner-interface source](https://github.com/Maierhofer-Technology/SilverCraft/tree/2bdc67bddb183ddad46715761dfd1b0b97037013/drivers/scanner-interface) in a sibling directory named `scanner-interface` and select Rust 1.99.1.
 
 ```sh
-cargo test --locked --all-targets
+cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo clippy --locked --no-default-features --all-targets -- -D warnings
 cargo test --locked --no-default-features --all-targets
 cargo run --locked --example plan
 cargo run --locked --bin silvercraft-epson-v850 -- --plan fluid-mount negative 29100 38500 60000 66000 2400 rgb-ir16
 ```
+
+### Native packages
+
+[Native scanner workers](.github/workflows/worker.yml) runs only by manual dispatch. Leave **Publish release** off to test packaging on macOS, Windows and Linux for x86-64 and ARM64. Each runner repeats the shared checks, tests the release executable and uploads its package. The macOS workers receive an ad hoc signature and a strict signature check.
+
+After reviewing a stable tag, a maintainer can select it and enable `publish_release`. Before starting the six builds, the workflow requires a tag matching `v<package version>` at the dispatched commit on `main` in the canonical repository. Only the release job has write access. It checks the tag again and verifies the uploaded workers and `SHA256SUMS` before publishing. Pull requests cannot publish packages.
 
 ## Worker protocol 1
 

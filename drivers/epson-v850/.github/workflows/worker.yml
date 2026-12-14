@@ -3,16 +3,29 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish the selected version tag after all six worker builds pass.
+        description: I reviewed the selected stable tag. Publish after all six builds pass.
         type: boolean
         default: false
 permissions:
   contents: read
-env:
-  CARGO_INCREMENTAL: 0
-  CARGO_PROFILE_DEV_DEBUG: 0
 jobs:
+  check_tag:
+    name: Validate the requested release tag
+    if: inputs.publish_release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a stable version tag on main
+        shell: bash
+        run: bash .github/scripts/check-tag.sh
   worker:
+    needs: check_tag
+    if: ${{ !cancelled() && (!inputs.publish_release || needs.check_tag.result == 'success') }}
+    timeout-minutes: 20
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -29,26 +42,18 @@ jobs:
         with:
           path: epson-v850
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./epson-v850/.github/actions/verify
         with:
-          repository: Maierhofer-Technology/SilverCraft
-          ref: 2bdc67bddb183ddad46715761dfd1b0b97037013 # SilverCraft scanner-interface 0.1.0
-          sparse-checkout: drivers/scanner-interface
-          path: silvercraft
-          persist-credentials: false
-      - name: Test and build the worker
+          target: ${{ matrix.target }}
+      - name: Verify the release binary and package the worker
         shell: bash
+        working-directory: epson-v850
         env:
           NATIVE_TARGET: ${{ matrix.target }}
+          CARGO_INCREMENTAL: 0
         run: |
-          cp -R silvercraft/drivers/scanner-interface scanner-interface
-          rustup toolchain install "1.99.1-$NATIVE_TARGET" --profile minimal --component clippy
-          export RUSTUP_TOOLCHAIN="1.99.1-$NATIVE_TARGET"
-          cd epson-v850
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked --all-targets
-          cargo clippy --locked --no-default-features --all-targets -- -D warnings
-          cargo test --locked --no-default-features --all-targets
+          set -euo pipefail
+          cargo test --locked --release --test offline_worker
           cargo build --locked --release --bin silvercraft-epson-v850
           suffix=''
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
@@ -59,13 +64,10 @@ jobs:
           fi
           version=$("$worker" --version)
           protocol=$("$worker" --protocol)
+          # Accept either LF or CRLF from a Windows console.
+          version=${version%$'\r'}
+          protocol=${protocol%$'\r'}
           test "$protocol" = 1
-          capabilities=$("$worker" --capabilities)
-          [[ "$capabilities" == *'"offline_planning":true'* && "$capabilities" == *'"capture_verified":false'* ]]
-          controls=$("$worker" --capture-controls)
-          [[ "$controls" == *'"field":"center_35mm"'* && "$controls" == *'"reflective_resolutions_ppi":[300]'* ]]
-          plan=$("$worker" --plan fluid-mount negative 29100 38500 60000 66000 2400 rgb-ir16)
-          [[ "$plan" == *'"width":5670'* && "$plan" == *'"capture_verified":false'* ]]
           mkdir package
           cp "$worker" "package/silvercraft-epson-v850-v$version-p$protocol-$NATIVE_TARGET$suffix"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -76,8 +78,8 @@ jobs:
           if-no-files-found: error
   release:
     name: Publish verified worker release
-    needs: worker
-    if: inputs.publish_release && github.repository == 'Maierhofer-Technology/epson-v850'
+    needs: [check_tag, worker]
+    if: inputs.publish_release && github.ref_type == 'tag' && github.repository == 'Maierhofer-Technology/epson-v850'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
@@ -90,22 +92,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Validate tag and assemble workers
+      - name: Assemble the six verified workers
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(python3 - <<'PY'
-          import tomllib
-          with open("Cargo.toml", "rb") as manifest:
-              print(tomllib.load(manifest)["package"]["version"])
-          PY
-          )
-          if [[ "$GITHUB_REF_TYPE" != tag || "$GITHUB_REF_NAME" != "v$version" ||
-              ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Select the stable tag v$version to publish this worker." >&2
-            exit 1
-          fi
+          version="${GITHUB_REF_NAME#v}"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           targets=(
             aarch64-apple-darwin x86_64-apple-darwin
