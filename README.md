@@ -2,11 +2,11 @@
 
 # SilverCraft
 
-SilverCraft is open-source film and slide scanner software for macOS, Windows, and Linux, focused on capturing and preserving the original scanner samples. Native USB capture profiles for the reflecta RPS 10M and Epson Perfection V850 Pro have been tested on Intel macOS. SilverCraft saves scans as RGB16 TIFFs and verifies the samples by reading them back. An archive TIFF can also retain a separate infrared image when one is available.
+SilverCraft is an open-source scanner app for macOS, Windows, and Linux. Scan negatives, slides and photo prints, organize your collection and repair dust and scratches without changing the original files. SilverCraft saves the scanner's RGB16 samples in a TIFF and reads them back to verify every value. An archive TIFF can also retain a separate infrared image when one is available.
 
 Use **Transmission** to inspect the negative. The optional positive proof is a quick framing preview. For negative inversion, color correction, and development, export a linear RGB DNG to LightCraft or a dedicated negative converter.
 
-[Download the latest release](https://github.com/Maierhofer-Technology/SilverCraft/releases/latest) · [Report an issue](https://github.com/Maierhofer-Technology/SilverCraft/issues/new/choose) · [Join the discussion](https://github.com/Maierhofer-Technology/SilverCraft/discussions) · [Support on Ko-fi](https://ko-fi.com/maierhofertechnology)
+[Download the latest release](https://github.com/Maierhofer-Technology/SilverCraft/releases/latest) · [Supported drivers](#supported-clean-room-scanner-drivers) · [Report an issue](https://github.com/Maierhofer-Technology/SilverCraft/issues/new/choose) · [Join the discussion](https://github.com/Maierhofer-Technology/SilverCraft/discussions) · [Support on Ko-fi](https://ko-fi.com/maierhofertechnology)
 
 ![SilverCraft 0.2.1 Capture workspace showing a Kodak Gold 200 negative from the reflecta RPS 10M in Transmission view](docs/media/rps10m-transmission.jpg)
 
@@ -24,25 +24,75 @@ Use **Transmission** to inspect the negative. The optional positive proof is a q
 
 Verify packages with the release's `SHA256SUMS`. SilverCraft checks for a newer stable app release at startup when enabled in Settings. Use **Updates** in the top bar to check manually. On macOS, the app verifies the new bundle, replaces a writable installed copy, and relaunches. Windows and Linux use their verified platform installers.
 
-## Scanner compatibility
+## Supported clean-room scanner drivers
 
-Use **Scanner drivers…** in SilverCraft to find your model. **Description** opens the selected driver's README. **Refresh catalog** retrieves new listings independently of app updates and uses the last available list offline. **Check for driver updates** looks for compatible packages from each worker's release feed. [reflecta RPS 10M driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) · [Epson V850 driver releases](https://github.com/Maierhofer-Technology/epson-v850/releases)
+SilverCraft uses independently implemented Rust drivers. Each has its own source repository, issue tracker and package releases. These are the models with verified capture profiles.
+
+| Scanner | Driver repository | Packages |
+| --- | --- | --- |
+| reflecta RPS 10M | [reflecta-rps10m](https://github.com/Maierhofer-Technology/reflecta-rps10m) | [Releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) |
+| Epson Perfection V850 Pro | [epson-v850](https://github.com/Maierhofer-Technology/epson-v850) | [Releases](https://github.com/Maierhofer-Technology/epson-v850/releases) |
+
+See the [clean-room research process](docs/research.md) and [tested capture profiles](#capture-profiles-tested-on-intel-macos) for the evidence and limits of each implementation.
+
+### Scanner compatibility
+
+SilverCraft installs without scanner drivers. You can list USB devices, open TIFFs and work on repairs before installing anything else. Install one SilverCraft package per model on the computer connected to the scanners.
+
+Select the device row in **USB scanners**. **Install driver…** or **Update driver…** opens the matching entry in **Settings → Drivers**. Select the install or update action there, then select the device again. **Ready** means a capture package is available locally. Selecting the row checks the unit and firmware and opens the workspace directly. No scan or film movement starts on connection.
+
+Use **Settings → Drivers** to review installed versions first, search for another model and check for driver updates. **Scanner drivers…** on the start screen and File menu opens the same page. Package changes take effect immediately for new connections. The app updater has its own **Settings → Updates** page. **Refresh catalog** updates model listings separately from the driver packages. Existing tabs retain their version until you reconnect. If a compatible package has not been published, the manager reports this. [reflecta packages](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) · [Epson packages](https://github.com/Maierhofer-Technology/epson-v850/releases) · [Local package tests](docs/bench/2026-12-14-packages.md)
+
+### Capture profiles tested on Intel macOS
 
 | Scanner | Current support |
 | --- | --- |
-| reflecta RPS 10M | Firmware 1.70 was tested on an Intel Mac at 1250 ppi, including RGB16 capture, film transport, fine positioning, and manual focus. |
-| Epson Perfection V850 Pro | Native USB RGB16 capture of the measured dry-holder area at 150 and 300 ppi on firmware 1.11. The downloadable planning worker also covers reflective crops and the optional fluid mount. |
+| reflecta RPS 10M | Firmware 1.70. Full-frame 35 mm strips at 1,250 ppi with transport, fine positioning and manual focus. [Mounted positive slides](docs/bench/2026-12-14-recipes.md#reflecta-rps-10m-firmware-170) at 1,250, 2,500 and 5,000 ppi without film movement. |
+| Epson Perfection V850 Pro | Firmware 1.11. [Dry film holder](docs/bench/2026-12-14-resolution.md) at 150, 300, 600, 1,200 and 2,400 ppi. The [3,200, 4,800 and 6,400 ppi profiles](docs/bench/2026-12-14-recipes.md) capture only the center 36.58 × 24.38 mm of that area. [Paper photos](#scan-a-paper-photo) on the glass at 300 ppi. Epson 0.1.x packages support offline planning only. |
 | Other models | Open a scanner observation to help investigate support. |
 
-Native infrared capture on both scanners is still under investigation.
+Native infrared capture on both scanners is still under investigation. SilverCraft can use a separate registered infrared scan or a two-image HDRi TIFF for repair. [Bench results and remaining checks](docs/bench/2026-12-14.md)
 
 ## Scan and organize a roll
 
-1. On **Choose a scanner**, click **Refresh USB** and select the unit by USB location. Use **Scanner drivers…** to install the reflecta RPS 10M worker. Search by model, short name, or USB ID. Driver updates are separate from app updates. Press **Command+T** on macOS or **Ctrl+T** on Windows and Linux to start another scanner session. Each tab keeps its own scanner, controls, and project folder.
-2. In **Position & focus**, align the film, set focus where supported, and make a **Preview scan**. The Epson scans at 150 ppi for previews. The reflecta displays a reduced preview of its 1250 ppi capture.
-3. In **Capture**, set a project folder, filename prefix, and next number. For example, a prefix of `2026-08 Verona Leica M2 FP4` yields `2026-08 Verona Leica M2 FP4 - 001.tiff`. Choose a supported optical resolution and, optionally, a crop within the captured region in millimeters. **Scan frame** saves the original samples in that area and verifies the TIFF. **Scan series…** on the reflecta starts at a manually aligned full frame and advances between scans. **Save folder settings** writes the capture settings, manual focus, and fine-positioning step count to `SilverCraft.toml`.
+1. Click the scanner row with the desired USB location or focus it and press Enter. Use **File → Choose scanner…** to reconnect a restarted scanner in the same tab. Press **Command+T** on macOS or **Ctrl+T** on Windows and Linux to start a second scanner session. Each tab keeps its own scanner, controls, and project folder.
+2. In **Position & focus**, align the film, set focus where supported, and make a **Preview scan**. The Epson previews the standard holder field at 150 ppi or takes the matching center crop from a 300 ppi preview. The reflecta displays a reduced preview of its 1250 ppi capture.
+3. In **Capture**, set a project folder, filename prefix, and next number. For example, a prefix of `2026-08 Verona Leica M2 FP4` yields `2026-08 Verona Leica M2 FP4 - 001.tiff`. Choose a verified scanner resolution and, optionally, a crop within the captured region in millimeters. **Scan frame** saves the original samples in that area and verifies the TIFF. Use **Scan series…** on the reflecta for a [supervised strip run](#scan-a-strip). **Save folder settings** writes the capture settings, manual focus, and fine-positioning step count to `SilverCraft.toml`.
 4. In **Inspect**, use ↑ and ↓ to step through SilverCraft-generated `.tiff` files in the folder. **Density** reads relative RGB optical density over the original transmission samples. **Edit frames…** assigns an estimated analog capture date, renames or numbers one or all project frames, and can increment a complete timestamp by a fixed interval.
 5. In **Export**, save a DNG for development. The DNG preserves RGB16 sample values and uses a generic color interpretation for uncalibrated scans. When an infrared plane is available, keep the archive TIFF alongside the DNG to preserve it. **Open Folder** lets you review a folder offline. **Open TIFFs…** opens individual RGB16 files, including legacy `.tif` scans.
+
+## Choose a scan recipe
+
+**Standard** in Capture selects 1,250 ppi for a 35 mm strip, 2,500 ppi for a mounted slide with a current driver, 1,200 ppi for the Epson film holder or 300 ppi for a paper photo. The resolution menu lists only measured choices for the installed driver and medium. Switching Epson sources or holder fields clears the output crop. Check the preview after switching. **Capture details** shows the raster, physical size, pitch, firmware and driver. The TIFF retains the request separately from focus readings. **Inspect** reports the original channel levels and endpoint counts.
+
+For a mounted positive, remove the strip first and insert the slide in the front slot. Refresh the film status. At 1,250 ppi you can choose [100% or 125% relative RGB exposure](docs/bench/2026-12-14-slides.md). The brighter setting can clip highlights. Both 2,500 and 5,000 ppi use 100%. The 5,000 ppi test returned 7,101 × 4,784 pixels in about four minutes. The displayed sampling rate is independent of optical resolving power.
+
+### Scan a paper photo
+
+On the Epson, choose **Capture → Scan source → Paper photo**. This option requires a package with the [reflective profile](docs/bench/2026-12-14-recipes.md#reflective-paper-photo) introduced in 0.2.0-dev.4. The fixed field starts at the marked corner of the glass and covers 113.79 × 165.27 mm. A full capture produces a 1,344 × 1,952 RGB16 TIFF at 300 ppi.
+
+1. Remove the film holder. Fit the [white document mat](https://files.support.epson.com/docid/cpd4/cpd41530.pdf#page=39) in the lid with the white side facing the glass.
+2. Place one print up to 10 × 15 cm face down in portrait orientation at the [marked corner](https://files.support.epson.com/docid/cpd4/cpd41530.pdf#page=15). Close the lid gently.
+3. Use **Preview scan** to check the edges before saving. To return to film, remove the mat, reinstall the holder and select **Film holder**.
+
+### Scan a strip
+
+In **Scan series…**, edit **Prefix** and **First number** and check up to three example names. **Start series** applies the changes to the current session. Each saved frame gets one RGB16 TIFF. Existing files, repair sidecars and reserved names are skipped. Preview scans consume no file numbers. Native infrared acquisition is still pending.
+
+Supervise the reflecta and keep the film path clear. For a 35 mm color negative strip starting at index 0, **Scan series…** uses optical scans to locate the first image. It can advance up to two extra full frames across the leader and make fine adjustments totaling up to 240 motor steps per image. The series stops for inspection if alignment or transport is uncertain.
+
+Choose a known frame count when possible. The open-ended option continues while positions can be confirmed. The film can leave the rollers. **Stop series** finishes the current operation and keeps verified files. The transport index alone cannot establish full coverage, detect a missed exposure, or distinguish a jam from the end of the strip.
+
+## Remove dust and scratches
+
+Open a saved RGB16 TIFF. Select **Dust & scratches** in the workspace switcher.
+
+1. Choose **Heal**, set the brush radius in source pixels, then click a speck or trace a scratch. Zoom with the wheel and hold Space while dragging to pan. **Restore** removes repairs from the painted area.
+2. For infrared repair, use a tagged SilverCraft RGB + IR archive. To create one, choose **Pair IR TIFF…** for a separate Gray8 or Gray16 image, or **Use page 2 as IR…** for a two-image HDRi file. Confirm that the IR scan shows the same film at the same scale, orientation and crop. SilverCraft checks the raster layout but cannot align two scans for you. Pairing creates a new archive with its own edit history.
+3. Switch between **View infrared** and **Original** to check registration at the same magnification. Enable **Automatic**, adjust **Sensitivity** and review the pink **Mask**. Manual strokes override the automatic mask. Use manual repair when the IR image contains scene detail. Use **Undo** or **Redo** to refine the result.
+4. SilverCraft saves each completed edit beside the source, for example in `frame.tiff.repair.json`. Back up this file with the TIFF. **Save copy…** writes a separate verified RGB16 TIFF. Keep the original archive for its unedited samples and infrared plane. The regular **Export** workspace still uses the original samples.
+
+To change the workspace appearance, open **Settings → Workbench** and preview **System**, **Light**, or **Dark**. **Apply** saves your choices and **Cancel** restores the previous appearance.
 
 ## Help bring another scanner back
 
@@ -50,14 +100,28 @@ You can contribute a compatible-model report, test a package, document a repeata
 
 ## Build and automate
 
-The desktop runs the installed reflecta worker for USB operations. The CLI and MCP server also provide the in-process Rust acquisition path for development. Both paths use the same capture code and TIFF writer. This checkout includes the scanner crates. Network downloads use curl.
+The desktop, CLI and MCP server use the same package store and TIFF writer. USB acquisition runs in the selected model's separate Rust worker. The app builds with device features disabled. The repository contains source for building the workers independently. Network downloads use curl. Use `install-rps-driver` or `install-epson-driver` for compatible published packages. The [local build procedure](docs/architecture.md#local-driver-builds) is for development before publication.
 
 ```sh
 cargo run --locked
 cargo run --locked -- export-replay sample.tiff
+cargo run --locked -- list-devices
 cargo run --locked -- project /absolute/path/to/scans
+cargo run --locked -- pair-infrared rgb.tiff ir.tiff paired.tiff
+cargo run --locked -- export-repaired paired.tiff automatic.tiff --auto-ir 50
+cargo run --locked -- export-repaired frame.tiff edited.tiff
 cargo run --locked -- mcp --output-dir /absolute/path/to/scans
 ```
+
+For a two-image HDRi TIFF, pass the same input path twice to `pair-infrared`. The `--auto-ir` option takes a sensitivity of 1–100 and leaves saved edits untouched. Omit it to render the saved edits. Choose a new filename for each output. A leftover `.repair.json` reserves the old name even if the TIFF has been moved.
+
+For an Epson film holder, use `silvercraft --device <location> scan-epson-v850 <new.tiff> --ppi 600`. MCP exposes the same operation as `scan_epson_holder` with `filename`, `location` and `resolution_ppi`. The default is 300 ppi. The full 2,400 ppi holder raster produces a roughly 310 MiB TIFF and took about three minutes on the test Mac. Opening a scan starts no new exposure.
+
+For a [paper photo](#scan-a-paper-photo), use `silvercraft --device <location> scan-epson-print <new.tiff>` or call `scan_epson_print` with `filename` and `location`. The print command uses the fixed 300 ppi field. It takes no resolution argument.
+
+For a slide, use `silvercraft --device <location> scan-rps10m <new.tiff> --mounted-slide --ppi 1250 --exposure-percent 125`. MCP exposes `scan_current_frame` with `mounted_slide`, `resolution_ppi` and `exposure_percent`. Use `measure-frame <path>` to inspect original RGB16 values.
+
+For a supervised [strip run](#scan-a-strip) of three images, use `silvercraft --device <location> scan-strip <folder> Frame 3`. MCP uses `scan_strip` with `location`, `prefix` and either `count` or `until_stop: true`. The count refers to saved images. Locating and aligning frames can require additional scans and film movement.
 
 The MCP server uses stdio. Point your client to the SilverCraft executable and pass `mcp --output-dir /absolute/path/to/scans`. Use `list_devices` and `inspect_scanner` to identify a unit. Hardware tools accept the explicit USB `location`. The CLI accepts `--device <location>` before a scanner command. [Design guide](DESIGN.md) · [Architecture](docs/architecture.md) · [Build guide](docs/ci.md) · [Protocol and name research](docs/research.md)
 

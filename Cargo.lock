@@ -675,10 +675,11 @@ checksum = "773fa9c96dd0dbef887e39d0ed6177f141cce4d68e6041df77570aa3702dfa13"
 
 [[package]]
 name = "epson-v850"
-version = "0.1.1"
+version = "0.2.1"
 dependencies = [
- "nusb",
  "scanner-interface",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2094,9 +2095,8 @@ dependencies = [
 
 [[package]]
 name = "reflecta-rps10m"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
- "nusb",
  "scanner-interface",
  "serde",
  "serde_json",
@@ -2372,7 +2372,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "silvercraft"
-version = "0.2.1"
+version = "0.5.0"
 dependencies = [
  "eframe",
  "epson-v850",

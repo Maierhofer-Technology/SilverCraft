@@ -1,15 +1,11 @@
+use super::theme::palette;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Ui, pos2, vec2,
 };
 
 pub(super) const CHROME: Color32 = Color32::from_rgb(29, 32, 38);
 pub(super) const CHROME_TEXT: Color32 = Color32::from_rgb(226, 230, 237);
-pub(super) const CANVAS: Color32 = Color32::from_rgb(244, 246, 248);
-pub(super) const LINE: Color32 = Color32::from_rgb(216, 219, 224);
-pub(super) const INK: Color32 = Color32::from_rgb(49, 54, 63);
-pub(super) const MUTED: Color32 = Color32::from_rgb(100, 105, 113);
 pub(super) const ORANGE: Color32 = Color32::from_rgb(255, 174, 112);
-pub(super) const TINT: Color32 = Color32::from_rgb(255, 240, 227);
 pub(super) const ACTION_WIDTH: f32 = 76.0;
 const ACTION_HEIGHT: f32 = 64.0;
 
@@ -18,14 +14,16 @@ pub(super) enum Mode {
     Capture,
     PositionFocus,
     Inspect,
+    Repair,
     Export,
 }
 
 impl Mode {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::PositionFocus,
         Self::Capture,
         Self::Inspect,
+        Self::Repair,
         Self::Export,
     ];
 
@@ -34,6 +32,7 @@ impl Mode {
             Self::Capture => "Capture",
             Self::PositionFocus => "Position & focus",
             Self::Inspect => "Inspect",
+            Self::Repair => "Dust & scratches",
             Self::Export => "Export",
         }
     }
@@ -43,6 +42,7 @@ impl Mode {
             Self::Capture => Icon::Scan,
             Self::PositionFocus => Icon::Focus,
             Self::Inspect => Icon::Inspect,
+            Self::Repair => Icon::Repair,
             Self::Export => Icon::Save,
         }
     }
@@ -52,6 +52,7 @@ impl Mode {
             Self::Capture => "Save scans to the project folder.",
             Self::PositionFocus => "Align the film, set focus, and make a preview.",
             Self::Inspect => "Review frames and measure relative density.",
+            Self::Repair => "Retouch by hand or use an infrared mask.",
             Self::Export => "Save the full-precision archival TIFF.",
         }
     }
@@ -69,23 +70,24 @@ pub(super) enum Icon {
     NudgeForward,
     Focus,
     Inspect,
+    Repair,
     Fit,
     Actual,
     Proof,
     Settings,
 }
 
-pub(super) fn floating_frame() -> egui::Frame {
+pub(super) fn floating_frame(ui: &Ui) -> egui::Frame {
     egui::Frame::NONE
-        .fill(Color32::WHITE)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(palette(ui).surface)
+        .stroke(Stroke::new(1.0, palette(ui).line))
         .corner_radius(8)
         .inner_margin(8)
         .shadow(egui::epaint::Shadow {
             offset: [0, 3],
             blur: 15,
             spread: 0,
-            color: Color32::from_black_alpha(25),
+            color: Color32::from_black_alpha(if ui.visuals().dark_mode { 64 } else { 25 }),
         })
 }
 
@@ -96,24 +98,24 @@ pub(super) fn group(ui: &mut Ui, label: &str, width: f32, contents: impl FnOnce(
         |ui| {
             ui.set_width(width);
             ui.horizontal_top(contents);
-            ui.label(RichText::new(label).size(10.5).color(MUTED));
+            ui.label(RichText::new(label).size(11.0).color(palette(ui).muted));
         },
     );
 }
 
 pub(super) fn switcher(ui: &mut Ui, mode: Mode, height: f32) -> Option<Mode> {
-    let response = ui.add_sized(vec2(92.0, height), egui::Button::new("").frame(false));
+    let response = ui.add_sized(vec2(100.0, height), egui::Button::new("").frame(false));
     let rect = response.rect;
     let painter = ui.painter();
     painter.rect(
         rect,
         8,
-        Color32::WHITE,
-        Stroke::new(1.0, LINE),
+        palette(ui).surface,
+        Stroke::new(1.0, palette(ui).line),
         egui::StrokeKind::Inside,
     );
     if response.hovered() || response.has_focus() {
-        painter.rect_filled(rect.shrink(5.0), 5, TINT);
+        painter.rect_filled(rect.shrink(5.0), 5, palette(ui).tint);
     }
     painter.line_segment(
         [
@@ -128,7 +130,7 @@ pub(super) fn switcher(ui: &mut Ui, mode: Mode, height: f32) -> Option<Mode> {
         center + vec2(0.0, -19.0),
         27.0,
         mode.icon(),
-        INK,
+        palette(ui).ink,
         ORANGE,
     );
     painter.text(
@@ -136,14 +138,14 @@ pub(super) fn switcher(ui: &mut Ui, mode: Mode, height: f32) -> Option<Mode> {
         Align2::CENTER_CENTER,
         mode.label(),
         FontId::proportional(11.5),
-        INK,
+        palette(ui).ink,
     );
     painter.text(
         center + vec2(-4.0, 23.0),
         Align2::CENTER_CENTER,
         "Workspace",
         FontId::proportional(9.0),
-        MUTED,
+        palette(ui).muted,
     );
     let caret = center + vec2(28.0, 23.0);
     painter.line(
@@ -152,7 +154,7 @@ pub(super) fn switcher(ui: &mut Ui, mode: Mode, height: f32) -> Option<Mode> {
             caret + vec2(0.0, 2.0),
             caret + vec2(3.0, -1.0),
         ],
-        Stroke::new(1.0, MUTED),
+        Stroke::new(1.0, palette(ui).muted),
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -162,19 +164,61 @@ pub(super) fn switcher(ui: &mut Ui, mode: Mode, height: f32) -> Option<Mode> {
         )
     });
 
-    egui::Popup::menu(&response)
+    workspace_menu(&response, mode)
+}
+
+/// Keep the preview accessible in a short window, including at 200% UI scale.
+pub(super) fn compact_bar(
+    ui: &mut Ui,
+    mode: Mode,
+    width: f32,
+    actions: impl FnOnce(&mut Ui),
+) -> Option<Mode> {
+    floating_frame(ui)
+        .inner_margin(4)
+        .show(ui, |ui| {
+            ui.set_width(width - 10.0);
+            ui.horizontal(|ui| {
+                let selector = ui.button(format!("Workspace  ·  {}  ▾", mode.label()));
+                let picked = workspace_menu(&selector, mode);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let tools = ui.button("Tools  ▾");
+                    egui::Popup::from_toggle_button_response(&tools)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .layout(egui::Layout::top_down(egui::Align::Min))
+                        .show(|ui| {
+                            ui.set_width((width - 24.0).min(920.0));
+                            egui::ScrollArea::horizontal()
+                                .id_salt(("workspace-tools-menu", mode.label()))
+                                .show(ui, |ui| {
+                                    ui.horizontal_top(actions);
+                                });
+                        });
+                });
+                picked
+            })
+            .inner
+        })
+        .inner
+}
+
+fn workspace_menu(response: &egui::Response, mode: Mode) -> Option<Mode> {
+    egui::Popup::menu(response)
         .width(310.0)
         .show(|ui| {
-            ui.small("WORKSPACE");
+            let compact = ui.ctx().content_rect().height() < 440.0;
+            if !compact {
+                ui.small("WORKSPACE");
+            }
             let mut chosen = None;
             for item in Mode::ALL {
                 let response = ui.add_sized(
-                    vec2(310.0, 43.0),
+                    vec2(310.0, if compact { 29.0 } else { 43.0 }),
                     egui::Button::selectable(item == mode, "").frame(false),
                 );
                 let row = response.rect;
                 if item == mode || response.hovered() || response.has_focus() {
-                    ui.painter().rect_filled(row, 5, TINT);
+                    ui.painter().rect_filled(row, 5, palette(ui).tint);
                 }
                 if item == mode {
                     ui.painter().rect_filled(
@@ -183,7 +227,15 @@ pub(super) fn switcher(ui: &mut Ui, mode: Mode, height: f32) -> Option<Mode> {
                             vec2(3.0, row.height() - 8.0),
                         ),
                         2,
-                        ORANGE,
+                        palette(ui).accent,
+                    );
+                }
+                if response.has_focus() {
+                    ui.painter().rect_stroke(
+                        row,
+                        5,
+                        (1.5, palette(ui).accent),
+                        egui::StrokeKind::Inside,
                     );
                 }
                 paint_icon(
@@ -191,23 +243,25 @@ pub(super) fn switcher(ui: &mut Ui, mode: Mode, height: f32) -> Option<Mode> {
                     pos2(row.left() + 21.0, row.center().y),
                     22.0,
                     item.icon(),
-                    INK,
-                    ORANGE,
+                    palette(ui).ink,
+                    palette(ui).accent,
                 );
                 ui.painter().text(
                     row.min + vec2(41.0, 7.0),
                     Align2::LEFT_TOP,
                     item.label(),
                     FontId::proportional(13.0),
-                    INK,
+                    palette(ui).ink,
                 );
-                ui.painter().text(
-                    row.min + vec2(41.0, 24.0),
-                    Align2::LEFT_TOP,
-                    item.description(),
-                    FontId::proportional(10.5),
-                    MUTED,
-                );
+                if !compact {
+                    ui.painter().text(
+                        row.min + vec2(41.0, 24.0),
+                        Align2::LEFT_TOP,
+                        item.description(),
+                        FontId::proportional(11.0),
+                        palette(ui).muted,
+                    );
+                }
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Button,
@@ -267,7 +321,7 @@ fn draw_button(
     };
     if enabled && (selected || response.hovered() || response.has_focus()) {
         let fill = if selected {
-            TINT
+            palette(ui).tint
         } else {
             ui.visuals().widgets.hovered.weak_bg_fill
         };
@@ -279,7 +333,7 @@ fn draw_button(
                 rect.left_bottom() + vec2(8.0, -1.0),
                 rect.right_bottom() + vec2(-8.0, -1.0),
             ],
-            Stroke::new(2.0, ORANGE),
+            Stroke::new(2.0, palette(ui).accent),
         );
     }
     let center = if compact {
@@ -293,7 +347,7 @@ fn draw_button(
         if compact { 16.0 } else { 23.0 },
         icon,
         text,
-        if enabled { ORANGE } else { text },
+        if enabled { palette(ui).accent } else { text },
     );
     if !compact {
         ui.painter().text(
@@ -303,6 +357,10 @@ fn draw_button(
             FontId::proportional(11.5),
             text,
         );
+    }
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, 5, (1.5, palette(ui).accent), egui::StrokeKind::Inside);
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, label)
@@ -407,6 +465,18 @@ pub(super) fn paint_icon(
             path(&[(2.5, 2.5), (9., 9.)], stroke);
             path(&[(-5., -2.), (1., -2.)], glow);
         }
+        Icon::Repair => {
+            path(
+                &[(-5., 3.), (5., -8.), (9., -4.), (-1., 6.), (-5., 3.)],
+                stroke,
+            );
+            path(
+                &[(-5., 3.), (-8., 4.), (-10., 9.), (-4., 9.), (-1., 6.)],
+                glow,
+            );
+            path(&[(-7., -9.), (-7., -3.)], glow);
+            path(&[(-10., -6.), (-4., -6.)], glow);
+        }
         Icon::Fit => {
             for (x, y) in [(-1., -1.), (-1., 1.), (1., -1.), (1., 1.)] {
                 path(
@@ -444,6 +514,30 @@ pub(super) fn paint_icon(
                 })
                 .collect::<Vec<_>>();
             path(&points, stroke);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_ribbon_fits_one_row_at_twice_the_normal_scale() {
+        let ctx = egui::Context::default();
+        super::super::theme::install(&ctx);
+        for mode in Mode::ALL {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390.0, 265.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let bar = ui.scope(|ui| compact_bar(ui, mode, 374.0, |_| unreachable!()));
+                assert!(bar.inner.is_none());
+                assert!(bar.response.rect.height() <= 40.0);
+                assert!(bar.response.rect.width() <= 374.0);
+            })
+            .drop_without_applying_deltas();
         }
     }
 }

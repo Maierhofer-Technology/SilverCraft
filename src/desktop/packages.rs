@@ -13,19 +13,13 @@ use std::{
     },
 };
 
-pub(super) fn data_folder() -> io::Result<PathBuf> {
-    super::settings::preferences_path()?
-        .parent()
-        .map(Path::to_owned)
-        .ok_or_else(|| io::Error::other("Missing SilverCraft user data folder."))
-}
+use driver_packages::data_folder;
 
 pub(super) fn driver_store(driver: Driver) -> io::Result<Store> {
-    data_folder().map(|directory| Store::for_driver(&directory, driver))
+    Store::for_user(driver)
 }
 
 pub(super) struct Packages {
-    open: Option<Page>,
     query: String,
     catalog: Arc<Catalog>,
     catalog_checked: bool,
@@ -56,12 +50,6 @@ struct DriverRelease {
     available: io::Result<Option<Available>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Drivers,
-    Updates,
-}
-
 enum ResultValue {
     DriverReleases([DriverRelease; Driver::ALL.len()]),
     Installed(Installed),
@@ -88,7 +76,6 @@ impl Packages {
             })
             .collect();
         let mut packages = Self {
-            open: None,
             query: String::new(),
             catalog: Arc::new(data_folder().map_or_else(
                 |_| Catalog::bundled(),
@@ -115,8 +102,12 @@ impl Packages {
         packages
     }
 
-    pub fn is_open(&self) -> bool {
-        self.open.is_some()
+    #[cfg(test)]
+    pub(super) fn offline(ctx: &egui::Context) -> Self {
+        let mut packages = Self::new(ctx, false, Arc::default());
+        packages.catalog_checked = true;
+        packages.checked_drivers = true;
+        packages
     }
 
     pub fn has_app_update(&self) -> bool {
@@ -127,23 +118,11 @@ impl Packages {
         self.drivers.get(&driver)?.installed.as_ref()
     }
 
-    pub fn open_drivers(&mut self, ctx: &egui::Context) {
-        self.open = Some(Page::Drivers);
-        if !self.catalog_checked {
-            self.refresh_catalog(ctx);
-        }
-        if self.task.is_none() && !self.checked_drivers {
-            self.check_drivers(ctx);
-        }
-    }
-
-    pub fn open_driver(&mut self, ctx: &egui::Context, driver: Driver) {
-        self.query = driver.model().into();
-        self.open_drivers(ctx);
+    pub fn filter_drivers(&mut self, driver: Option<Driver>) {
+        self.query = driver.map_or_else(String::new, |driver| driver.model().to_owned());
     }
 
     pub fn open_updates(&mut self, ctx: &egui::Context) {
-        self.open = Some(Page::Updates);
         if self.task.is_none() && self.app_release.is_none() {
             self.check_app(ctx, false);
         }
@@ -228,7 +207,7 @@ impl Packages {
         });
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    pub fn poll(&mut self) {
         self.poll_catalog();
         let Some(task) = &self.task else {
             return;
@@ -248,7 +227,12 @@ impl Packages {
                     let entry = self.drivers.entry(release.driver).or_default();
                     match release.available {
                         Ok(available) => {
-                            entry.message = if available.is_some() {
+                            entry.message = if available.is_some()
+                                || entry
+                                    .installed
+                                    .as_ref()
+                                    .is_some_and(|p| release.driver.supports_capture(&p.package))
+                            {
                                 String::new()
                             } else {
                                 "No compatible driver package is published yet.".into()
@@ -262,7 +246,7 @@ impl Packages {
             Ok(ResultValue::Installed(installed)) => {
                 let driver = installed.driver;
                 self.driver_message = format!(
-                    "{} driver v{} installed.",
+                    "{} driver v{} installed. Select the scanner to connect.",
                     driver.model(),
                     installed.package.version
                 );
@@ -291,38 +275,24 @@ impl Packages {
                 self.app_message = error.to_string();
             }
         }
-        if self.open == Some(Page::Drivers) && !self.checked_drivers {
-            self.check_drivers(ctx);
-        }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, can_update: bool) {
-        let Some(page) = self.open else {
-            return;
-        };
-        let mut close = false;
-        let response = egui::Modal::new(egui::Id::new("silvercraft-packages")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 45.0).clamp(260.0, 480.0));
-            match page {
-                Page::Drivers => self.show_drivers(ui),
-                Page::Updates => self.show_updates(ui, can_update),
-            }
-            ui.separator();
-            close = ui.button("Close").clicked();
-        });
-        if close || response.should_close() {
-            self.open = None;
+    pub fn show_drivers(&mut self, ui: &mut egui::Ui) {
+        if !self.catalog_checked {
+            self.refresh_catalog(ui.ctx());
         }
-    }
-
-    fn show_drivers(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Scanner drivers");
+        if self.task.is_none() && !self.checked_drivers {
+            self.check_drivers(ui.ctx());
+        }
+        ui.strong("Scanner drivers");
+        ui.small(
+            "Install each model separately. Package changes apply immediately to new connections.",
+        );
         ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .hint_text("Search model, alias, or USB ID")
                 .desired_width(f32::INFINITY),
         );
-        ui.add_space(5.0);
         let idle = self.task.is_none();
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -356,65 +326,77 @@ impl Packages {
         if visible.is_empty() {
             ui.weak("No drivers match your search.");
         }
-        egui::ScrollArea::vertical()
-            .max_height(380.0)
-            .show(ui, |ui| {
-                for entry in visible {
+        let (installed, others): (Vec<_>, Vec<_>) = visible
+            .into_iter()
+            .partition(|entry| entry.driver().and_then(|d| self.installed(d)).is_some());
+        for (heading, entries) in [("Installed", installed), ("Catalog", others)] {
+            if !entries.is_empty() {
+                ui.strong(heading);
+                for entry in entries {
                     ui.push_id(entry.id(), |ui| self.show_driver(ui, entry));
-                    ui.add_space(6.0);
                 }
-            });
+            }
+        }
     }
 
     fn show_driver(&mut self, ui: &mut egui::Ui, catalog_entry: &CatalogEntry) {
-        super::ribbon::floating_frame().show(ui, |ui| {
+        super::ribbon::floating_frame(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.strong(catalog_entry.model());
-            if !catalog_entry.aliases().is_empty() {
-                ui.small(catalog_entry.aliases().join(" · "));
+            let driver = catalog_entry.driver();
+            let entry = driver.and_then(|id| self.drivers.get(&id));
+            let installed = entry.and_then(|entry| entry.installed.clone());
+            let available = entry.and_then(|entry| entry.available.clone());
+            let message = entry.map(|entry| entry.message.clone()).unwrap_or_default();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(catalog_entry.model());
+                if let Some(active) = &installed {
+                    ui.colored_label(
+                        super::theme::palette(ui).accent,
+                        format!("v{}", active.package.version),
+                    );
+                }
+            });
+            if let Some(active) = &installed
+                && !active.driver.supports_capture(&active.package)
+            {
+                ui.label("Update this planning-only driver to enable scanning.");
             }
-            if !catalog_entry.usb_ids().is_empty() {
-                ui.small(format!("USB {}", catalog_entry.usb_ids().join(" · ")));
-            }
-            let Some(driver) = catalog_entry.driver() else {
-                ui.small("Catalog listing only. Worker support is pending.");
+            ui.collapsing("Package details", |ui| {
+                if !catalog_entry.aliases().is_empty() {
+                    ui.small(catalog_entry.aliases().join(" · "));
+                }
+                if !catalog_entry.usb_ids().is_empty() {
+                    ui.small(format!("USB {}", catalog_entry.usb_ids().join(" · ")));
+                }
+                ui.hyperlink_to(
+                    "Driver documentation",
+                    format!(
+                        "https://github.com/Maierhofer-Technology/{}/blob/main/README.md",
+                        catalog_entry.id()
+                    ),
+                );
+            });
+            let Some(driver) = driver else {
+                ui.small("Catalog listing only. No driver available.");
                 return;
             };
-            ui.hyperlink_to(
-                "Description",
-                format!(
-                    "https://github.com/Maierhofer-Technology/{}/blob/main/README.md",
-                    catalog_entry.id()
-                ),
-            );
-            let Some(entry) = self.drivers.get(&driver) else {
-                return;
-            };
-            let installed = entry.installed.clone();
-            let available = entry.available.clone();
-            let message = entry.message.clone();
-            if driver == Driver::EpsonV850 {
-                ui.small("Optional offline planning package");
-            }
-            if let Some(installed) = &installed {
-                ui.label(format!("Installed v{}", installed.package.version));
-            }
-            if let Some(available) = available {
+            if let Some(available) = available.filter(|candidate| {
+                installed.as_ref().is_none_or(|current| {
+                    driver_packages::update_available(&current.package, candidate)
+                })
+            }) {
                 ui.label(format!(
                     "Available v{} · {:.1} MB",
                     available.package.version,
                     available.package.size as f64 / 1_000_000.0
                 ));
-                let can_install = installed.as_ref().is_none_or(|installed| {
-                    driver_packages::update_available(&installed.package, &available)
-                });
                 let label = if installed.is_some() {
                     "Update driver"
                 } else {
                     "Install driver"
                 };
                 if ui
-                    .add_enabled(self.task.is_none() && can_install, egui::Button::new(label))
+                    .add_enabled(self.task.is_none(), egui::Button::new(label))
                     .clicked()
                 {
                     self.checking_driver = true;
@@ -433,8 +415,8 @@ impl Packages {
         });
     }
 
-    fn show_updates(&mut self, ui: &mut egui::Ui, can_update: bool) {
-        ui.heading("SilverCraft updates");
+    pub fn show_updates(&mut self, ui: &mut egui::Ui, can_update: bool) {
+        ui.strong("SilverCraft updates");
         ui.label(concat!("Installed v", env!("CARGO_PKG_VERSION")));
         let idle = self.task.is_none();
         ui.horizontal_wrapped(|ui| {

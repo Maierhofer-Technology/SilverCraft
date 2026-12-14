@@ -85,6 +85,7 @@ impl Dialog {
             };
             if destination != *source {
                 check_new_path(&destination)?;
+                check_new_path(&silvercraft::repair::sidecar_path(&destination))?;
             }
             if !names.insert(destination.clone()) {
                 return Err(io::Error::other("Two frames would receive the same name."));
@@ -221,5 +222,29 @@ fn check_new_path(path: &Path) -> io::Result<()> {
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_checks_even_the_last_renamed_frames_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["first.tiff", "second.tiff"].map(|name| dir.path().join(name));
+        let mut dialog = Dialog::new(None, paths.to_vec(), "Roll".into());
+        dialog.change_date = false;
+        dialog.rename = true;
+        let plan = dialog.plan().unwrap();
+        assert_eq!(plan.len(), 2);
+        let conflict = silvercraft::repair::sidecar_path(&plan[1].destination);
+        std::fs::write(&conflict, b"saved edits").unwrap();
+        assert!(
+            dialog
+                .plan()
+                .is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(std::fs::read(conflict).unwrap(), b"saved edits");
     }
 }

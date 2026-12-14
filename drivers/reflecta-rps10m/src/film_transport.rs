@@ -77,9 +77,9 @@ impl Error for FilmTransportError {
 }
 
 impl IdentifiedScanner {
-    /// Read one DD status on the identified family. Does not initialize or move film.
+    /// Wait for readiness and read one DD status without initializing or moving film.
     pub fn film_status(self) -> io::Result<[u8; 8]> {
-        read_film_status(&mut self.into_scan_transport()?)
+        query_status(&mut self.into_scan_transport()?)
     }
 
     /// Issue one operator-selected movement and consume the current USB claim.
@@ -93,6 +93,22 @@ impl IdentifiedScanner {
             .map_err(FilmTransportError::MovementNotRequested)?;
         move_strip(&mut session, direction)
     }
+
+    /// Advance once only if both DD checks in this claim report the
+    /// requested settled strip index, before and after focus preparation.
+    pub fn advance_from(self, expected_index: u8) -> Result<TransportReceipt, FilmTransportError> {
+        let mut session = self
+            .into_scan_transport()
+            .map_err(FilmTransportError::MovementNotRequested)?;
+        move_strip_from(&mut session, FilmDirection::Next, Some(expected_index))
+    }
+}
+
+// Only a standalone status request needs this readiness check. Capture, focus
+// and film transport have their own measured command sequences.
+fn query_status(usb: &mut impl Transport) -> io::Result<[u8; 8]> {
+    wait_until_ready(usb)?;
+    read_film_status(usb)
 }
 
 pub(crate) fn read_film_status(usb: &mut impl Transport) -> io::Result<[u8; 8]> {
@@ -106,22 +122,14 @@ pub(crate) fn read_film_status(usb: &mut impl Transport) -> io::Result<[u8; 8]> 
         })
 }
 
-const LEFT_EXIT: [u8; 8] = [0, 0, 0xe1, 3, 0, 0, 8, 0];
-
-pub(crate) fn require_scan_status(status: &[u8; 8]) -> io::Result<()> {
-    if *status == LEFT_EXIT {
-        return Ok(()); // A physical acquisition succeeded at this gate position.
-    }
-    require_loaded_status(status)
-}
-
 pub(crate) fn require_loaded_status(status: &[u8; 8]) -> io::Result<()> {
-    // The third byte is a relative index. The focus can change while the film
-    // remains still. The loaded reference reported a maximum focus of 30.
-    // Bits 0 and 2 indicate medium and strip carrier. The other
-    // observed bits change independently as the strip moves through the gate.
-    if matches!(status, [0, 0, _, focus, 30, 0, flags, 0 | 1] if *focus <= 30 && flags & !0x38 == 0x05)
-    {
+    if crate::worker::requires_restart(status) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unverified reflecta film state (0x4d). Once idle, restart the scanner and reconnect it. Check the strip position before continuing.",
+        ));
+    }
+    if crate::worker::is_loaded_strip(status) {
         return Ok(());
     }
     Err(io::Error::new(
@@ -150,9 +158,28 @@ fn move_strip(
     usb: &mut impl Transport,
     direction: FilmDirection,
 ) -> Result<TransportReceipt, FilmTransportError> {
+    move_strip_from(usb, direction, None)
+}
+
+fn move_strip_from(
+    usb: &mut impl Transport,
+    direction: FilmDirection,
+    expected_index: Option<u8>,
+) -> Result<TransportReceipt, FilmTransportError> {
     use FilmTransportError::MovementNotRequested;
     let initial = read_film_status(usb).map_err(MovementNotRequested)?;
     check_start(&initial, direction).map_err(MovementNotRequested)?;
+    if let Some(expected) = expected_index
+        && initial[2] != expected
+    {
+        return Err(MovementNotRequested(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Expected strip index {expected}, received {}. Inspect the film position.",
+                initial[2]
+            ),
+        )));
+    }
     // The measured preparation command sets absolute focus. Preserve a valid
     // existing setting, or use the reference default after a newly loaded strip reports zero.
     let focus = initial[3].max(1);
@@ -160,6 +187,12 @@ fn move_strip(
     wait_until_ready(usb).map_err(MovementNotRequested)?;
     let before = read_film_status(usb).map_err(MovementNotRequested)?;
     check_start(&before, direction).map_err(MovementNotRequested)?;
+    if before[2] != initial[2] {
+        return Err(MovementNotRequested(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The strip index changed during preparation. Check the film position before moving it.",
+        )));
+    }
     let unconfirmed = |cause| FilmTransportError::MovementUnconfirmed {
         direction,
         status_before: before,
@@ -238,7 +271,35 @@ mod tests {
         }
     }
     #[test]
-    fn read_only_status_sends_only_dd() {
+    fn standalone_status_polls_only_readiness_then_reads_dd_once() {
+        let mut usb = Fake::new();
+        usb.statuses = [0x08, 0x00, 0x01, 0x00].into();
+        usb.readings = [crate::worker::MOUNTED_AFTER_SCAN_STATUS].into();
+        assert_eq!(
+            query_status(&mut usb).unwrap(),
+            crate::worker::MOUNTED_AFTER_SCAN_STATUS
+        );
+        assert!(usb.statuses.is_empty());
+        assert!(usb.readings.is_empty());
+        assert_eq!(usb.commands, [[0; 6], [0; 6], [0xdd, 0, 0, 0, 8, 0]]);
+    }
+
+    #[test]
+    fn standalone_status_stops_on_readiness_error_and_never_resubmits_dd() {
+        let mut usb = Fake::new();
+        usb.statuses = [0x02].into();
+        assert!(query_status(&mut usb).is_err());
+        assert_eq!(usb.commands, [[0; 6]]);
+
+        let mut usb = Fake::new();
+        usb.statuses = [0x00, 0x08].into();
+        assert!(query_status(&mut usb).is_err());
+        assert_eq!(usb.commands, [[0; 6], [0xdd, 0, 0, 0, 8, 0]]);
+        assert_eq!(usb.readings.len(), 3);
+    }
+
+    #[test]
+    fn internal_status_sends_only_dd() {
         let mut usb = Fake::new();
         assert_eq!(read_film_status(&mut usb).unwrap(), INSERTED_STRIP);
         assert_eq!(usb.commands, [[0xdd, 0, 0, 0, 8, 0]]);
@@ -284,6 +345,61 @@ mod tests {
         assert_eq!(usb.commands[4], [0xd1, 0, 0, 0, 4, 0, 5, 1, 0, 1]);
     }
     #[test]
+    fn guarded_advance_refuses_a_stale_index_before_preparation_or_motion() {
+        for raw in [
+            INSERTED_STRIP,
+            crate::worker::E3_17_MOUNTED_STATUS,
+            crate::worker::E3_17_MOUNTED_AFTER_SCAN_STATUS,
+            crate::worker::E3_17_EMPTY_STATUS,
+            crate::worker::STARTUP_STATUS,
+            [0, 0, 1, 1, 30, 0, 0x4d, 1],
+        ] {
+            let mut usb = Fake::new();
+            usb.readings[0] = raw;
+            assert!(matches!(
+                move_strip_from(&mut usb, FilmDirection::Next, Some(1)),
+                Err(FilmTransportError::MovementNotRequested(_))
+            ));
+            assert_eq!(usb.commands, [[0xdd, 0, 0, 0, 8, 0]]);
+        }
+        let mut usb = Fake::new();
+        usb.readings[1][2] = 1;
+        assert!(matches!(
+            move_strip_from(&mut usb, FilmDirection::Next, Some(0)),
+            Err(FilmTransportError::MovementNotRequested(_))
+        ));
+        assert_eq!(usb.motion_count(), 0);
+    }
+
+    #[test]
+    fn guarded_advance_uses_the_measured_sequence_once_even_if_unconfirmed() {
+        for (next, disconnected) in [(1, false), (0, false), (1, true)] {
+            let mut usb = Fake::new();
+            usb.readings[1][3] = 1;
+            usb.readings[2] = [0, 0, next, 0, 30, 0, 0x0d, 0];
+            usb.disconnect_after_motion = disconnected;
+            let response = move_strip_from(&mut usb, FilmDirection::Next, Some(0));
+            assert_eq!(usb.motion_count(), 1);
+            assert_eq!(usb.commands[4], [0xd1, 0, 0, 0, 4, 0, 4, 1, 0, 0]);
+            if disconnected {
+                assert!(matches!(
+                    response,
+                    Err(FilmTransportError::MovementUnconfirmed { .. })
+                ));
+            } else {
+                let receipt = response.unwrap();
+                assert_eq!(receipt.status_before[2], 0);
+                assert_eq!(receipt.status_after[2], next);
+                assert_eq!(receipt.expected_index_reported(), next == 1);
+                assert_eq!(
+                    usb.commands.iter().map(|cmd| cmd[0]).collect::<Vec<_>>(),
+                    [0xdd, 0xd1, 0, 0xdd, 0xd1, 0, 0xdd]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn physical_next_reports_a_loaded_zero_to_one_index_change() {
         let mut usb = Fake::new();
         usb.readings[1][3] = 1;
@@ -293,6 +409,19 @@ mod tests {
         assert_eq!(receipt.status_before[2], 0);
         assert_eq!(receipt.status_after[2], 1);
         assert_eq!(usb.motion_count(), 1);
+    }
+    #[test]
+    fn a_changed_index_during_preparation_prevents_an_extra_step() {
+        for direction in [FilmDirection::Next, FilmDirection::Previous] {
+            let mut usb = Fake::new();
+            usb.readings[0][2] = 2;
+            usb.readings[1][2] = 3;
+            assert!(matches!(
+                move_strip(&mut usb, direction),
+                Err(FilmTransportError::MovementNotRequested(_))
+            ));
+            assert_eq!(usb.motion_count(), 0);
+        }
     }
     #[test]
     fn no_movement_at_index_edges_before_or_after_initialization() {
@@ -355,10 +484,30 @@ mod tests {
         }
     }
     #[test]
+    fn slide_slot_status_rejects_both_directions_before_any_focus_or_motion() {
+        for status in [
+            crate::worker::MOUNTED_STATUS,
+            crate::worker::MOUNTED_AFTER_SCAN_STATUS,
+            crate::worker::EMPTY_STATUS,
+            crate::worker::EMPTY_AFTER_SCAN_STATUS,
+        ] {
+            for direction in [FilmDirection::Next, FilmDirection::Previous] {
+                let mut usb = Fake::new();
+                usb.readings[0] = status;
+                assert!(matches!(
+                    move_strip(&mut usb, direction),
+                    Err(FilmTransportError::MovementNotRequested(_))
+                ));
+                assert_eq!(usb.commands, [[0xdd, 0, 0, 0, 8, 0]]);
+            }
+        }
+    }
+
+    #[test]
     fn unexpected_loader_state_or_failed_read_stops_before_movement() {
         for stage in [0, 1] {
             let mut usb = Fake::new();
-            usb.readings[stage] = LEFT_EXIT;
+            usb.readings[stage] = crate::worker::LEFT_EXIT_STATUS;
             assert!(matches!(
                 move_strip(&mut usb, FilmDirection::Next),
                 Err(FilmTransportError::MovementNotRequested(_))

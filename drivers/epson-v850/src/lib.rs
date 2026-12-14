@@ -1,20 +1,31 @@
-//! Discovery, offline planning, and guarded holder acquisition for the Epson V850.
+//! Discovery, offline planning, and guarded RGB16 acquisition for the Epson V850.
 #![forbid(unsafe_code)]
 
+pub mod controls;
+mod geometry;
+#[cfg(feature = "device")]
 mod native;
 mod planning;
+pub mod worker;
 
 use scanner_interface::UsbDevice;
 
+pub use geometry::{
+    CENTER_35MM_ON_300PPI, HOLDER_150PPI, HOLDER_300PPI, HOLDER_RESOLUTIONS, HolderField,
+    REFLECTIVE_300PPI, REFLECTIVE_RESOLUTIONS, STANDARD_HOLDER_RESOLUTIONS, holder_field,
+    holder_geometry,
+};
+#[cfg(feature = "device")]
 pub use native::{
-    HOLDER_150PPI, HOLDER_300PPI, capture_holder_150ppi, capture_holder_300ppi, identify_at,
+    capture_configured_at, capture_holder_150ppi, capture_holder_300ppi, capture_holder_at,
+    identify_at,
 };
 pub use planning::{
     BedRect, CaptureAvailability, FilmMount, FilmPolarity, PixelRect, PlanError, ScanChannels,
     ScanPlan, ScanRequest, ScanSource,
 };
 
-/// Version of the Epson worker's command-line interface.
+/// Version of the Epson worker's command-line and JSON interfaces.
 pub const WORKER_PROTOCOL: u32 = 1;
 
 /// Matches the shared V800/V850 USB identifiers. Product names vary by region.

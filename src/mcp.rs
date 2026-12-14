@@ -34,14 +34,62 @@ struct MoveArgs {
     direction: crate::FilmDirection,
 }
 
+fn ppi_choices(values: &[u32], default: u32) -> schemars::Schema {
+    let mut choices = values.to_vec();
+    choices.sort_unstable();
+    schemars::json_schema!({"type":"integer","enum":choices,"default":default})
+}
+
+fn epson_ppi(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    ppi_choices(epson_v850::HOLDER_RESOLUTIONS, 300)
+}
+
+fn reflecta_ppi(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    ppi_choices(crate::recipes::SLIDE_RESOLUTIONS, 1250)
+}
+
+fn slide_percent(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let levels = reflecta_rps10m::controls::capabilities().mounted_exposure_percent;
+    schemars::json_schema!({"type":"integer","enum":levels})
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ScanArgs {
     /// Host USB location returned by list_devices. Omit only for a unique matching scanner.
     location: Option<String>,
     filename: String,
-    /// Optional manual focus, 1 through 30 on the measured scanner.
+    /// Require a mounted slide. Disable strip controls and manual focus.
+    mounted_slide: Option<bool>,
+    /// Scanner sampling resolution. Use 1250 ppi for a strip frame.
+    #[schemars(schema_with = "reflecta_ppi")]
+    resolution_ppi: Option<u32>,
+    /// Relative RGB exposure request for a mounted slide at 1250 ppi only.
+    #[schemars(schema_with = "slide_percent")]
+    exposure_percent: Option<u8>,
+    /// Optional manual focus, 1 through 30 on the measured filmstrip.
     focus: Option<u8>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EpsonScanArgs {
+    /// Host USB location returned by list_devices. Omit only for a unique matching scanner.
+    location: Option<String>,
+    /// A new .tif or .tiff filename in the output directory.
+    filename: String,
+    /// Dry-holder sampling. At 3200 ppi and above only the 36.58 × 24.38 mm center is captured.
+    #[schemars(schema_with = "epson_ppi")]
+    resolution_ppi: Option<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EpsonPrintArgs {
+    /// Host USB location returned by list_devices. Omit only for a unique matching scanner.
+    location: Option<String>,
+    /// A new .tif or .tiff filename in the output directory.
+    filename: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -67,6 +115,41 @@ struct FocusArgs {
 #[serde(deny_unknown_fields)]
 struct LocationArgs {
     location: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StripArgs {
+    /// Location of the reflecta with a loaded 35 mm filmstrip.
+    location: String,
+    /// Portable filename prefix in the configured output directory.
+    prefix: String,
+    /// Choose a positive number of frames, or explicitly set until_stop instead.
+    count: Option<u32>,
+    /// Continue until transport cannot be confirmed. The film can leave the rollers.
+    until_stop: Option<bool>,
+}
+
+impl StripArgs {
+    fn total(&self) -> io::Result<Option<u32>> {
+        crate::naming::filename(&self.prefix, 1)?;
+        match (self.count, self.until_stop.unwrap_or(false)) {
+            (Some(1..), false) | (None, true) => Ok(self.count),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a positive count or set until_stop to true, exclusively.",
+            )),
+        }
+    }
+}
+
+// If the client cancels its request, stop before the next physical operation.
+struct StopOnDrop(std::sync::Arc<crate::series::Control>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.request_stop();
+    }
 }
 
 fn output_path(dir: &Path, name: &str) -> io::Result<PathBuf> {
@@ -114,7 +197,7 @@ fn tool_result<T: serde::Serialize>(result: io::Result<T>) -> Result<CallToolRes
 #[tool_router]
 impl Server {
     #[tool(
-        description = "List matching USB scanner families without opening a device. Native reflecta capture requires a separate identity check.",
+        description = "List USB candidates without opening a device. Identification and capture require the installed model package.",
         annotations(read_only_hint = true)
     )]
     fn list_devices(&self) -> Result<CallToolResult, ErrorData> {
@@ -137,7 +220,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Scan the film currently in the reflecta RPS 10M gate at 1250 ppi. Starts one optical scan, leaves the film position unchanged and saves a verified new RGB16 TIFF."
+        description = "Scan a strip frame on the reflecta RPS 10M at 1250 ppi. For a mounted slide, set mounted_slide to true and omit focus. Starts one optical scan without film transport and saves a verified new RGB16 TIFF."
     )]
     async fn scan_current_frame(
         &self,
@@ -147,12 +230,96 @@ impl Server {
         tool_result(
             tokio::task::spawn_blocking(move || {
                 path.and_then(|path| {
-                    crate::scan_rps_at(args.location.as_deref(), &path, args.focus)
+                    crate::scan_reflecta(
+                        args.location.as_deref(),
+                        &path,
+                        args.mounted_slide.unwrap_or(false),
+                        args.focus,
+                        crate::ScanOptions {
+                            resolution_ppi: args.resolution_ppi.unwrap_or(1250),
+                            slide_exposure_percent: args.exposure_percent,
+                            area: None,
+                        },
+                    )
                 })
             })
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
         )
+    }
+
+    #[tool(
+        description = "Save a verified Epson V850 dry-holder RGB16 TIFF. At 150–2400 ppi the field is 70.44 × 86.02 mm. At 3200, 4800 and 6400 ppi only the 36.58 × 24.38 mm center is scanned.",
+        annotations(idempotent_hint = false)
+    )]
+    async fn scan_epson_holder(
+        &self,
+        Parameters(args): Parameters<EpsonScanArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let path = output_path(&self.output_dir, &args.filename);
+        tool_result(
+            tokio::task::spawn_blocking(move || {
+                crate::scan_epson_v850_at(
+                    args.location.as_deref(),
+                    &path?,
+                    args.resolution_ppi.unwrap_or(300),
+                )
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
+        )
+    }
+
+    #[tool(
+        description = "Scan a print on the Epson V850 at 300 ppi and save a verified RGB16 TIFF. Remove the film holder, fit the white document mat and place the print face down in portrait orientation at the marked corner of the glass. The field is fixed at 113.79 × 165.27 mm.",
+        annotations(idempotent_hint = false)
+    )]
+    async fn scan_epson_print(
+        &self,
+        Parameters(args): Parameters<EpsonPrintArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let path = output_path(&self.output_dir, &args.filename);
+        tool_result(
+            tokio::task::spawn_blocking(move || {
+                crate::scan_epson_print_at(args.location.as_deref(), &path?)
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
+        )
+    }
+
+    #[tool(
+        description = "Scan a 35 mm filmstrip at 1250 ppi, save each verified RGB16 frame and advance between frames. At index 0, optical scans search for the first image from the leader using up to two extra full steps and limited fine adjustments. The run stops if alignment is unclear. Supervise the scanner. The film can leave the rollers, especially with until_stop.",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    async fn scan_strip(
+        &self,
+        Parameters(args): Parameters<StripArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let total = match args.total() {
+            Ok(total) => total,
+            Err(error) => return tool_result::<()>(Err(error)),
+        };
+        let folder = self.output_dir.clone();
+        let control = std::sync::Arc::new(crate::series::Control::new(total));
+        let _cancel = StopOnDrop(control.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            let scanner = crate::inspect_scanner(&args.location)?;
+            let plan = crate::series::Plan {
+                folder:&folder, prefix:&args.prefix, first_number:1, focus:None, options: Default::default(),
+            };
+            let outcome = crate::series::scan_strip(&scanner, plan, &control, || {})?;
+            let last = outcome.last_saved.as_ref().and_then(|(path,_)| path.file_name()).and_then(|name|name.to_str());
+            Ok::<_,io::Error>(serde_json::json!({"completed":control.completed(),"last_filename":last,"stop":outcome.stop}))
+        }).await.map_err(|e| ErrorData::internal_error(e.to_string(),None))?;
+        let stopped = result
+            .as_ref()
+            .is_ok_and(|payload| !payload["stop"].is_null());
+        let mut reply = tool_result(result)?;
+        if stopped {
+            reply.is_error = Some(true);
+        }
+        Ok(reply)
     }
 
     #[tool(

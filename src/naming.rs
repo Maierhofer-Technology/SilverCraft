@@ -1,3 +1,4 @@
+//! Portable filenames and shared, in-process reservations for new captures.
 use std::{
     collections::HashSet,
     io,
@@ -7,7 +8,7 @@ use std::{
 
 static CAPTURES: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
-pub(super) fn filename(prefix: &str, number: u32) -> io::Result<String> {
+pub fn filename(prefix: &str, number: u32) -> io::Result<String> {
     let prefix = prefix.trim();
     if prefix.is_empty()
         || prefix.len() > 200
@@ -60,19 +61,14 @@ pub(super) fn filename(prefix: &str, number: u32) -> io::Result<String> {
     Ok(format!("{prefix}{separator}{number:03}.tiff"))
 }
 
-pub(super) struct CapturePath(pub PathBuf);
+pub struct CapturePath(pub PathBuf);
 
 impl CapturePath {
     pub fn reserve(folder: &Path, prefix: &str, mut number: u32) -> io::Result<(Self, u32)> {
         let mut active = CAPTURES.lock().unwrap_or_else(|error| error.into_inner());
         loop {
             let path = folder.join(filename(prefix, number)?);
-            let exists = match path.symlink_metadata() {
-                Ok(_) => true,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error),
-            };
-            if !exists && active.insert(path.clone()) {
+            if crate::tiff_destination_available(&path)? && active.insert(path.clone()) {
                 return Ok((Self(path), number));
             }
             number = number
@@ -94,6 +90,14 @@ impl Drop for CapturePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_names_with_an_orphaned_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(filename("Film", 1).unwrap());
+        std::fs::write(crate::repair::sidecar_path(&path), b"previous").unwrap();
+        assert_eq!(CapturePath::reserve(dir.path(), "Film", 1).unwrap().1, 2);
+    }
 
     #[test]
     fn generates_user_prefix_and_skips_reserved_names() {

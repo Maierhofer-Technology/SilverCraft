@@ -4,15 +4,27 @@
 
 use scanner_interface::UsbDevice;
 
+#[cfg(feature = "device")]
 pub mod acquisition;
 pub mod calibration;
+pub mod controls;
+#[cfg(feature = "device")]
 pub mod film_nudge;
+#[cfg(feature = "device")]
 pub mod film_transport;
+#[cfg(feature = "device")]
 pub mod focus;
+#[cfg(feature = "device")]
 mod identity_transaction;
+#[cfg(feature = "device")]
 pub mod inquiry;
+#[cfg(feature = "device")]
 pub mod transport;
 pub mod worker;
+
+mod protocol;
+#[cfg(not(feature = "device"))]
+pub use protocol::{acquisition, film_nudge, focus, transport};
 
 /// Published identifier pair for the RPS 10M / PrimeFilm XAs USB bridge.
 pub const USB_ID: (u16, u16) = (0x05e3, 0x0144);

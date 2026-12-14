@@ -6,10 +6,13 @@ use std::{
     sync::Mutex,
 };
 
+use driver_packages::{Driver, Store};
+use epson_v850::worker::{self as epson_worker, Command as EpsonCommand, Reply as EpsonReply};
 use reflecta_rps10m::calibration::{SENSOR_COLUMNS, ShadingCalibration};
 use reflecta_rps10m::worker::{self, Command as DriverCommand, Reply as DriverReply};
 use scanner_interface::{RawFrame, UsbDevice, list_usb_devices};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tiff::{
     ColorType,
     decoder::{Decoder, DecodingResult, Limits},
@@ -17,10 +20,20 @@ use tiff::{
     tags::{PhotometricInterpretation, Tag},
 };
 
+mod alignment;
 pub mod dng;
 pub mod driver_packages;
 pub mod mcp;
+pub mod measurements;
 pub mod metadata;
+pub mod naming;
+pub mod recipes;
+mod registration;
+use recipes::{Controls, DeviceSettings, Recipe};
+pub mod repair;
+pub mod repair_io;
+pub mod series;
+mod worker_process;
 
 pub const REPLAY_DESCRIPTION: &str = "SilverCraft synthetic negative fixture. Source: software replay. Samples: uncorrected 16-bit RGB, interleaved, top-down. No scanner, exposure, profile, or optical resolution is implied.";
 const EXTERNAL_DESCRIPTION: &str = "Externally supplied RGB16LE plane, interleaved, top-down. Scanner and prior processing are unknown. SilverCraft preserved the supplied sample values.";
@@ -36,11 +49,20 @@ enum FrameOrigin<'a> {
     SyntheticReplay,
     ExternalRgb16Le,
     ExternalRgbi16Le,
+    Derived {
+        kind: &'static str,
+        description: &'a str,
+        dpi: Option<u32>,
+        shading: Option<&'a ShadingCalibration>,
+    },
     NativeEpson {
         dpi: u32,
+        recipe: &'a Recipe,
     },
     NativeRps {
         dpi: u32,
+        recipe: Option<&'a Recipe>,
+        mounted_slide: bool,
         shading: Option<&'a ShadingCalibration>,
         focus: Option<&'a reflecta_rps10m::focus::FocusVerification>,
     },
@@ -100,6 +122,8 @@ pub struct ExportReport {
     pub verified_ir_samples: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus: Option<ScanFocusReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<Recipe>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -122,6 +146,8 @@ pub struct ScanArea {
 pub struct ScanOptions {
     pub resolution_ppi: u32,
     pub area: Option<ScanArea>,
+    /// Explicit requests are scoped to a verified mounted slide profile.
+    pub slide_exposure_percent: Option<u8>,
 }
 
 impl Default for ScanOptions {
@@ -129,6 +155,7 @@ impl Default for ScanOptions {
         Self {
             resolution_ppi: 1250,
             area: None,
+            slide_exposure_percent: None,
         }
     }
 }
@@ -243,33 +270,54 @@ fn write_verified_tiff(
 
 static DEVICE_OPERATIONS: DeviceOperations = DeviceOperations(Mutex::new(Vec::new()));
 
-struct DeviceOperations(Mutex<Vec<Option<String>>>);
+struct ActiveDevice {
+    location: Option<String>,
+    series_thread: Option<std::thread::ThreadId>,
+}
+
+struct DeviceOperations(Mutex<Vec<ActiveDevice>>);
 
 struct DeviceOperation<'a> {
     registry: &'a DeviceOperations,
     location: Option<String>,
+    series: bool,
 }
 
 impl DeviceOperations {
     fn claim(&self, location: Option<&str>) -> io::Result<DeviceOperation<'_>> {
+        self.reserve(location, false)
+    }
+
+    fn claim_series(&self, location: &str) -> io::Result<DeviceOperation<'_>> {
+        self.reserve(Some(location), true)
+    }
+
+    fn reserve(&self, location: Option<&str>, series: bool) -> io::Result<DeviceOperation<'_>> {
         if let Some(location) = location {
             reflecta_rps10m::transport::validate_usb_location(location)?;
         }
         let mut active = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if active
-            .iter()
-            .any(|entry| entry.is_none() || location.is_none() || entry.as_deref() == location)
-        {
+        let current = std::thread::current().id();
+        if active.iter().any(|entry| {
+            entry.location.is_none()
+                || location.is_none()
+                || (entry.location.as_deref() == location
+                    && (series || entry.series_thread != Some(current)))
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Another operation is in progress on the requested scanner.",
             ));
         }
         let location = location.map(str::to_owned);
-        active.push(location.clone());
+        active.push(ActiveDevice {
+            location: location.clone(),
+            series_thread: series.then_some(current),
+        });
         Ok(DeviceOperation {
             registry: self,
             location,
+            series,
         })
     }
 }
@@ -281,16 +329,82 @@ impl Drop for DeviceOperation<'_> {
             .0
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        active.retain(|entry| *entry != self.location);
+        active.retain(|entry| {
+            entry.location != self.location || entry.series_thread.is_some() != self.series
+        });
     }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct ScannerCapabilities {
     pub capture: bool,
+    pub scan_button: bool,
     pub frame_transport: bool,
     pub fine_transport: bool,
     pub manual_focus: bool,
+}
+
+/// Reflecta film status or the operator-selected Epson source, independent of the displayed TIFF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Carrier {
+    FilmStrip,
+    StripStarting,
+    MountedSlide,
+    Empty,
+    ExitGate,
+    RestartRequired,
+    Unknown,
+    EpsonHolder,
+    EpsonReflective,
+}
+
+impl Carrier {
+    fn from_gate(status: [u8; 8]) -> Self {
+        match status {
+            _ if worker::is_mounted_slide(&status) => Self::MountedSlide,
+            _ if worker::is_empty_gate(&status) => Self::Empty,
+            _ if worker::requires_restart(&status) => Self::RestartRequired,
+            worker::STARTUP_STATUS => Self::StripStarting,
+            worker::LEFT_EXIT_STATUS => Self::ExitGate,
+            _ if worker::is_loaded_strip(&status) => Self::FilmStrip,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn capabilities(self) -> ScannerCapabilities {
+        let strip = self == Self::FilmStrip;
+        ScannerCapabilities {
+            capture: !matches!(self, Self::Unknown | Self::Empty | Self::RestartRequired),
+            scan_button: false,
+            frame_transport: strip,
+            fine_transport: strip,
+            manual_focus: strip,
+        }
+    }
+
+    fn rps_capture(self, focus: Option<u8>) -> io::Result<DriverCommand> {
+        match (self, focus) {
+            (Self::MountedSlide, None) => Ok(DriverCommand::CaptureMounted),
+            (Self::FilmStrip, _) | (Self::StripStarting | Self::ExitGate, None) => {
+                Ok(DriverCommand::Capture { focus })
+            }
+            (Self::Empty, _) => Err(io::Error::other(
+                "The film gate is empty. Load a slide or strip and refresh the film status.",
+            )),
+            (Self::MountedSlide, Some(_)) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Manual focus is unavailable for mounted slides.",
+            )),
+            (Self::RestartRequired, _) => Err(io::Error::other(
+                "Unverified reflecta film state (0x4d). Once idle, restart the scanner and reconnect it. Check the strip position before continuing.",
+            )),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unverified film gate. Check the medium and select the scanner again.",
+            )),
+        }
+    }
 }
 
 /// A verified session selection. USB addresses are rediscovered after reconnection.
@@ -301,11 +415,17 @@ pub struct ScannerSelection {
     pub location: String,
     pub model: String,
     pub firmware: String,
+    pub driver_version: String,
     pub capabilities: ScannerCapabilities,
+    pub carrier: Carrier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controls: Option<Controls>,
     #[serde(skip)]
     backend: ScannerBackend,
     #[serde(skip)]
-    worker: Option<driver_packages::Installed>,
+    worker: driver_packages::Installed,
+    #[serde(skip)]
+    scan_button_key: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -314,96 +434,175 @@ enum ScannerBackend {
     Epson,
 }
 
+fn sha256_hex(hasher: Sha256) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        write!(hex, "{byte:02x}").expect("writing to a string");
+    }
+    hex
+}
+
+fn button_key(usb_id: &str, serial: Option<&str>) -> Option<String> {
+    serial
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|serial| {
+            let mut hasher = Sha256::new();
+            hasher.update(usb_id.as_bytes());
+            hasher.update([0]);
+            hasher.update(serial.as_bytes());
+            sha256_hex(hasher)
+        })
+}
+
+// On a cold Mac the interface can appear just after USB configuration.
+// Only retry this pre-command failure during read-only identification.
+fn identify_when_ready<T>(mut identify: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match identify() {
+        Err(error) if error.to_string() == "interface not found" => {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            identify()
+        }
+        result => result,
+    }
+}
+
 impl ScannerSelection {
-    pub fn capture_resolutions(&self) -> &'static [u32] {
+    pub fn can_select_paper(&self) -> bool {
+        matches!(&self.controls, Some(Controls::Epson(c)) if !c.reflective_resolutions_ppi.is_empty())
+    }
+
+    /// The V850 does not report the operator's placement of a photo or the document mat.
+    pub fn select_epson_source(&mut self, carrier: Carrier) -> io::Result<()> {
+        if self.backend != ScannerBackend::Epson
+            || !(carrier == Carrier::EpsonHolder
+                || (carrier == Carrier::EpsonReflective && self.can_select_paper()))
+        {
+            return Err(unsupported_scanner_operation());
+        }
+        self.carrier = carrier;
+        self.capabilities = carrier.capabilities();
+        Ok(())
+    }
+
+    pub fn is_mounted_slide(&self) -> bool {
+        self.carrier == Carrier::MountedSlide
+    }
+
+    pub fn is_empty_gate(&self) -> bool {
+        self.carrier == Carrier::Empty
+    }
+
+    pub fn capture_resolutions(&self) -> &[u32] {
+        if let Some(Controls::Epson(controls)) = &self.controls {
+            return if self.carrier == Carrier::EpsonReflective {
+                &controls.reflective_resolutions_ppi
+            } else {
+                &controls.resolutions_ppi
+            };
+        }
+        if let Some(Controls::Reflecta(controls)) = &self.controls
+            && self.is_mounted_slide()
+        {
+            return &controls.mounted_resolutions_ppi;
+        }
         match self.backend {
             ScannerBackend::Reflecta => &[1250],
-            ScannerBackend::Epson => &[300, 150],
+            ScannerBackend::Epson => epson_v850::STANDARD_HOLDER_RESOLUTIONS,
         }
+    }
+
+    /// Opaque identifier for local preferences if the scanner reports a serial number.
+    pub fn scan_button_preference_key(&self) -> Option<&str> {
+        self.scan_button_key.as_deref()
+    }
+
+    /// The pinned driver does not yet expose a verified button event.
+    pub fn poll_scan_button(&self) -> io::Result<bool> {
+        Err(unsupported_scanner_operation())
     }
 
     pub fn connect(candidate: &ScannerCandidate) -> io::Result<Self> {
-        if candidate.usb_id == "04b8:0151" {
-            let _operation = DEVICE_OPERATIONS.claim(Some(&candidate.location))?;
-            let firmware = epson_v850::identify_at(&candidate.location)?;
-            return Ok(Self {
-                family: "Epson V800/V850 family",
-                location: candidate.location.clone(),
-                model: "Epson V850 / GT-X980".into(),
-                firmware,
-                capabilities: ScannerCapabilities {
-                    capture: true,
-                    frame_transport: false,
-                    fine_transport: false,
-                    manual_focus: false,
-                },
-                backend: ScannerBackend::Epson,
-                worker: None,
-            });
-        }
-        if candidate.usb_id != "05e3:0144" {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "This scanner family currently supports discovery only.",
-            ));
-        }
-        let _operation = DEVICE_OPERATIONS.claim(Some(&candidate.location))?;
-        let scanner = open_rps(Some(&candidate.location))?;
-        let supported = scanner.supports_measured_profile();
-        let firmware = scanner.identity().identity.revision.to_owned();
-        scanner.release()?;
-        if !supported {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "No capture profile for the reported scanner model and firmware.",
-            ));
-        }
-        Ok(Self {
-            family: "Reflecta RPS family",
-            location: candidate.location.clone(),
-            model: "RPS 10M / PrimeFilm XAs family".into(),
-            firmware,
-            capabilities: ScannerCapabilities {
-                capture: true,
-                frame_transport: true,
-                fine_transport: true,
-                manual_focus: true,
-            },
-            backend: ScannerBackend::Reflecta,
-            worker: None,
-        })
+        let driver = Driver::ALL
+            .into_iter()
+            .find(|driver| driver.usb_id() == candidate.usb_id)
+            .ok_or_else(unsupported_scanner_operation)?;
+        let installed = Store::for_user(driver)?.capture_driver()?;
+        Self::connect_packaged(candidate, installed)
     }
 
+    /// The selected worker stays pinned to this session. A failed operation
+    /// must never switch drivers or fall through to a second USB request.
     pub fn connect_packaged(
         candidate: &ScannerCandidate,
         worker: driver_packages::Installed,
     ) -> io::Result<Self> {
-        if candidate.usb_id != "05e3:0144"
-            || worker.driver != driver_packages::Driver::ReflectaRps10m
+        if candidate.usb_id != worker.driver.usb_id()
+            || !worker.driver.supports_capture(&worker.package)
+            || !candidate.capture_requires_identification
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "No scanner package for this USB family.",
+                "Install a compatible capture driver for this scanner.",
             ));
         }
-        let firmware = match driver_call(&worker, &candidate.location, DriverCommand::Identify)?.0 {
-            DriverReply::Identity { firmware } => firmware,
-            _ => return Err(unexpected_driver_reply()),
+        let location = &candidate.location;
+        let controls = Controls::query(&worker)?;
+        let (backend, model, firmware) = match worker.driver {
+            Driver::EpsonV850 => {
+                let firmware = identify_when_ready(|| {
+                    let bytes = epson_call(&worker, location, EpsonCommand::Identify)?;
+                    match epson_worker::decode_reply(&bytes)?.0 {
+                        EpsonReply::Identity { firmware } => Ok(firmware),
+                        _ => Err(unexpected_driver_reply()),
+                    }
+                })?;
+                (ScannerBackend::Epson, "Epson V850 / GT-X980", firmware)
+            }
+            Driver::ReflectaRps10m => {
+                let firmware = match identify_when_ready(|| {
+                    driver_call(&worker, location, DriverCommand::Identify)
+                })?
+                .0
+                {
+                    DriverReply::Identity { firmware } => firmware,
+                    _ => return Err(unexpected_driver_reply()),
+                };
+                (
+                    ScannerBackend::Reflecta,
+                    "RPS 10M / PrimeFilm XAs family",
+                    firmware,
+                )
+            }
+        };
+        let carrier = match backend {
+            ScannerBackend::Reflecta => read_carrier(&worker, location)?,
+            ScannerBackend::Epson => Carrier::EpsonHolder,
         };
         Ok(Self {
-            family: "Reflecta RPS family",
-            location: candidate.location.clone(),
-            model: "RPS 10M / PrimeFilm XAs family".into(),
+            family: candidate.family,
+            location: location.clone(),
+            model: model.into(),
             firmware,
-            capabilities: ScannerCapabilities {
-                capture: true,
-                frame_transport: true,
-                fine_transport: true,
-                manual_focus: true,
-            },
-            backend: ScannerBackend::Reflecta,
-            worker: Some(worker),
+            driver_version: worker.package.version.clone(),
+            capabilities: carrier.capabilities(),
+            carrier,
+            controls,
+            backend,
+            worker,
+            scan_button_key: button_key(&candidate.usb_id, None),
         })
+    }
+
+    /// Refresh the gate in the same pinned session without issuing a scan or film movement.
+    pub fn refresh_film_status(mut self) -> io::Result<Self> {
+        if self.backend != ScannerBackend::Reflecta {
+            return Err(unsupported_scanner_operation());
+        }
+        self.carrier = read_carrier(&self.worker, &self.location)?;
+        self.capabilities = self.carrier.capabilities();
+        Ok(self)
     }
 
     pub fn scan(&self, path: &Path, focus: Option<u8>) -> io::Result<ExportReport> {
@@ -412,7 +611,7 @@ impl ScannerSelection {
             focus,
             ScanOptions {
                 resolution_ppi: self.capture_resolutions()[0],
-                area: None,
+                ..ScanOptions::default()
             },
         )
     }
@@ -426,27 +625,17 @@ impl ScannerSelection {
         if !self.capture_resolutions().contains(&options.resolution_ppi) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Choose an optical resolution supported by this scanner profile.",
+                "Choose a scan resolution supported by this driver and medium.",
             ));
         }
-        let (width, height) = match self.backend {
-            ScannerBackend::Reflecta => (1775, 1196),
-            ScannerBackend::Epson => {
-                let area = if options.resolution_ppi == 150 {
-                    epson_v850::HOLDER_150PPI
-                } else {
-                    epson_v850::HOLDER_300PPI
-                };
-                (area.width, area.height)
-            }
-        };
+        let recipe = self.recipe(options, focus)?;
         let roi = options
             .area
-            .map(|area| pixel_area(area, options.resolution_ppi, width, height))
+            .map(|area| pixel_area(area, options.resolution_ppi, recipe.width, recipe.height))
             .transpose()?;
         let output = prepare_output(path)?;
         if self.backend == ScannerBackend::Epson {
-            let frame = self.capture_epson(options.resolution_ppi)?;
+            let frame = self.capture_epson(&recipe)?;
             let (frame, crop) = match roi {
                 Some(area) => {
                     let crop = SourceCrop::new(area, &frame);
@@ -459,40 +648,122 @@ impl ScannerSelection {
                 path,
                 FrameOrigin::NativeEpson {
                     dpi: options.resolution_ppi,
+                    recipe: &recipe,
                 },
                 crop,
                 output,
             );
         }
-        let capture = self.capture(focus)?;
+        let capture = self.capture(&recipe)?;
         match roi {
-            Some(area) => write_cropped_capture(&capture, area, path, output),
-            None => write_capture(&capture, path, output),
+            Some(area) => write_cropped_capture(&capture, &recipe, area, path, output),
+            None => write_capture(&capture, &recipe, path, output),
         }
     }
     /// Acquires each scanner's verified preview profile.
     pub fn preview(&self, focus: Option<u8>) -> io::Result<RawFrame> {
+        self.preview_with_exposure(focus, None)
+    }
+
+    /// Match the physical field of the chosen recipe, including a narrower holder profile.
+    pub fn preview_for_scan(
+        &self,
+        focus: Option<u8>,
+        options: ScanOptions,
+    ) -> io::Result<RawFrame> {
+        self.recipe(
+            ScanOptions {
+                area: None,
+                ..options
+            },
+            focus,
+        )?;
+        if self.carrier == Carrier::EpsonHolder
+            && epson_v850::holder_field(options.resolution_ppi)?
+                == epson_v850::HolderField::Center35mm
+        {
+            let frame = self.capture_epson(&self.recipe(
+                ScanOptions {
+                    resolution_ppi: 300,
+                    ..ScanOptions::default()
+                },
+                None,
+            )?)?;
+            let area = epson_v850::CENTER_35MM_ON_300PPI;
+            return crop_frame(
+                &frame,
+                &PixelArea {
+                    x: area.x as usize,
+                    y: area.y as usize,
+                    width: area.width as usize,
+                    height: area.height as usize,
+                },
+            );
+        }
+        self.preview_with_exposure(focus, options.slide_exposure_percent)
+    }
+
+    pub fn preview_with_exposure(
+        &self,
+        focus: Option<u8>,
+        slide_exposure_percent: Option<u8>,
+    ) -> io::Result<RawFrame> {
+        let resolution_ppi = if self.carrier == Carrier::EpsonReflective {
+            300
+        } else if self.backend == ScannerBackend::Epson {
+            150
+        } else {
+            1250
+        };
+        let recipe = self.recipe(
+            ScanOptions {
+                resolution_ppi,
+                area: None,
+                slide_exposure_percent,
+            },
+            focus,
+        )?;
         match self.backend {
-            ScannerBackend::Epson => self.capture_epson(150),
-            ScannerBackend::Reflecta => reduce_preview(&self.capture(focus)?.frame),
+            ScannerBackend::Epson => self.capture_epson(&recipe),
+            ScannerBackend::Reflecta => reduce_preview(&self.capture(&recipe)?.frame),
         }
     }
 
-    fn capture_epson(&self, resolution_ppi: u32) -> io::Result<RawFrame> {
-        let _operation = DEVICE_OPERATIONS.claim(Some(&self.location))?;
-        match resolution_ppi {
-            150 => epson_v850::capture_holder_150ppi(&self.location),
-            300 => epson_v850::capture_holder_300ppi(&self.location),
-            _ => Err(unsupported_scanner_operation()),
-        }
-    }
-    fn capture(&self, focus: Option<u8>) -> io::Result<reflecta_rps10m::acquisition::CurrentFrame> {
-        let Some(worker) = &self.worker else {
-            return capture_rps(Some(&self.location), focus);
+    fn capture_epson(&self, recipe: &Recipe) -> io::Result<RawFrame> {
+        let operation = match recipe.device {
+            Some(DeviceSettings::Epson(settings)) => EpsonCommand::CaptureConfigured { settings },
+            None => EpsonCommand::Capture {
+                resolution_ppi: recipe.resolution_ppi,
+            },
+            _ => return Err(unsupported_scanner_operation()),
         };
-        let (reply, plane) = driver_call(worker, &self.location, DriverCommand::Capture { focus })?;
+        let bytes = epson_call(&self.worker, &self.location, operation)?;
+        decode_epson_capture(&bytes, recipe.resolution_ppi, recipe.carrier)
+    }
+    fn capture(&self, recipe: &Recipe) -> io::Result<reflecta_rps10m::acquisition::CurrentFrame> {
+        let operation = match recipe.device {
+            Some(DeviceSettings::Reflecta(settings)) => DriverCommand::CaptureConfigured {
+                mounted_slide: self.is_mounted_slide(),
+                focus: recipe.strip_focus,
+                settings,
+            },
+            None => self.carrier.rps_capture(recipe.strip_focus)?,
+            _ => return Err(unsupported_scanner_operation()),
+        };
+        let (reply, plane) = driver_call(&self.worker, &self.location, operation)?;
         match reply {
-            DriverReply::Capture(header) => header.decode(&plane),
+            DriverReply::Capture(header) => {
+                let capture = header.decode(&plane)?;
+                if (capture.dpi, capture.frame.width(), capture.frame.height())
+                    != (recipe.resolution_ppi, recipe.width, recipe.height)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "The reflecta returned a different size or resolution.",
+                    ));
+                }
+                Ok(capture)
+            }
             _ => Err(unexpected_driver_reply()),
         }
     }
@@ -500,9 +771,7 @@ impl ScannerSelection {
         if !self.capabilities.manual_focus {
             return Err(unsupported_scanner_operation());
         }
-        let Some(worker) = &self.worker else {
-            return focus_rps_at(Some(&self.location), position);
-        };
+        let worker = &self.worker;
         match driver_call(worker, &self.location, DriverCommand::Focus { position })?.0 {
             DriverReply::Focus { reading } => Ok(reading.into()),
             _ => Err(unexpected_driver_reply()),
@@ -510,26 +779,43 @@ impl ScannerSelection {
     }
     /// Read the film status without initializing or moving the film transport.
     pub fn film_status(&self) -> io::Result<[u8; 8]> {
-        if !self.capabilities.frame_transport {
+        if self.backend != ScannerBackend::Reflecta {
             return Err(unsupported_scanner_operation());
         }
-        let Some(worker) = &self.worker else {
-            return film_status_at(Some(&self.location));
-        };
-        match driver_call(worker, &self.location, DriverCommand::Status)?.0 {
-            DriverReply::Status { raw } => Ok(raw),
-            _ => Err(unexpected_driver_reply()),
-        }
+        read_rps_status(&self.worker, &self.location)
     }
+    /// Only packages with the measured configured-capture contract can guard
+    /// the starting index in the same USB claim as the requested advance.
+    pub fn supports_series(&self) -> bool {
+        self.carrier == Carrier::FilmStrip
+            && self.capabilities.frame_transport
+            && matches!(self.controls, Some(Controls::Reflecta(_)))
+    }
+
+    fn advance_from(&self, expected_index: u8) -> io::Result<FilmMove> {
+        if !self.supports_series() || expected_index == u8::MAX {
+            return Err(unsupported_scanner_operation());
+        }
+        self.request_motion(
+            FilmDirection::Next,
+            DriverCommand::AdvanceFrom { expected_index },
+        )
+    }
+
     pub fn move_film(&self, direction: FilmDirection) -> io::Result<FilmMove> {
+        let next = matches!(direction, FilmDirection::Next);
+        self.request_motion(direction, DriverCommand::Move { next })
+    }
+
+    fn request_motion(
+        &self,
+        direction: FilmDirection,
+        command: DriverCommand,
+    ) -> io::Result<FilmMove> {
         if !self.capabilities.frame_transport {
             return Err(unsupported_scanner_operation());
         }
-        let Some(worker) = &self.worker else {
-            return move_rps_at(Some(&self.location), direction);
-        };
-        let next = matches!(direction, FilmDirection::Next);
-        match driver_call(worker, &self.location, DriverCommand::Move { next })?.0 {
+        match driver_call(&self.worker, &self.location, command)?.0 {
             DriverReply::Motion {
                 before,
                 after,
@@ -547,9 +833,7 @@ impl ScannerSelection {
         if !self.capabilities.fine_transport {
             return Err(unsupported_scanner_operation());
         }
-        let Some(worker) = &self.worker else {
-            return nudge_rps_at(Some(&self.location), direction, steps);
-        };
+        let worker = &self.worker;
         let next = matches!(direction, FilmDirection::Next);
         match driver_call(worker, &self.location, DriverCommand::Nudge { next, steps })?.0 {
             DriverReply::Motion { before, after, .. } => Ok(NudgeReport {
@@ -577,29 +861,115 @@ pub fn scan_epson_v850_at(
     path: &Path,
     resolution_ppi: u32,
 ) -> io::Result<ExportReport> {
-    let candidates: Vec<_> = scanner_candidates()?
-        .into_iter()
-        .filter(|candidate| candidate.usb_id == "04b8:0151")
-        .filter(|candidate| location.is_none_or(|location| candidate.location == location))
-        .collect();
-    let [candidate] = candidates.as_slice() else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "Select one attached Epson V850 by USB location.",
-        ));
-    };
-    ScannerSelection::connect(candidate)?.scan_with_options(
+    epson_v850::holder_geometry(resolution_ppi)?;
+    ensure_tiff_destination(path)?;
+    select_scanner(Driver::EpsonV850, location)?.scan_with_options(
         path,
         None,
         ScanOptions {
             resolution_ppi,
-            area: None,
+            ..ScanOptions::default()
         },
     )
 }
 
+/// One fixed glass area for a paper photograph. Never fall back to the film holder.
+pub fn scan_epson_print_at(location: Option<&str>, path: &Path) -> io::Result<ExportReport> {
+    ensure_tiff_destination(path)?;
+    let mut scanner = select_scanner(Driver::EpsonV850, location)?;
+    scanner.select_epson_source(Carrier::EpsonReflective)?;
+    scanner.scan_with_options(
+        path,
+        None,
+        ScanOptions {
+            resolution_ppi: 300,
+            ..Default::default()
+        },
+    )
+}
+
+fn select_scanner(driver: Driver, location: Option<&str>) -> io::Result<ScannerSelection> {
+    let (candidate, installed) = select_package(driver, location)?;
+    ScannerSelection::connect_packaged(&candidate, installed)
+}
+
+fn select_package(
+    driver: Driver,
+    location: Option<&str>,
+) -> io::Result<(ScannerCandidate, driver_packages::Installed)> {
+    if let Some(address) = location {
+        reflecta_rps10m::transport::validate_usb_location(address)?;
+    }
+    let installed = Store::for_user(driver)?.capture_driver()?;
+    let candidates: Vec<_> = scanner_candidates()?
+        .into_iter()
+        .filter(|candidate| candidate.usb_id == driver.usb_id())
+        .filter(|candidate| location.is_none_or(|address| candidate.location == address))
+        .collect();
+    let [candidate] = candidates.as_slice() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Select one attached {} by USB location.", driver.model()),
+        ));
+    };
+    Ok((candidate.clone(), installed))
+}
+
+fn epson_call(
+    installed: &driver_packages::Installed,
+    location: &str,
+    operation: EpsonCommand,
+) -> io::Result<Vec<u8>> {
+    let _operation = DEVICE_OPERATIONS.claim(Some(location))?;
+    worker_process::exchange_epson(
+        installed.verified_executable()?,
+        &epson_worker::Request {
+            protocol: epson_v850::WORKER_PROTOCOL,
+            location,
+            operation,
+        },
+    )
+}
+
+fn decode_epson_capture(bytes: &[u8], ppi: u32, carrier: Carrier) -> io::Result<RawFrame> {
+    let expected = carrier.epson_settings(ppi)?.profile()?.geometry;
+    let (reply, plane) = epson_worker::decode_reply(bytes)?;
+    match reply {
+        EpsonReply::Capture {
+            width,
+            height,
+            resolution_ppi,
+        } if (width, height, resolution_ppi) == (expected.width, expected.height, ppi) => {
+            RawFrame::from_le_rgb16(width, height, plane)
+        }
+        EpsonReply::Capture { .. } => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The Epson driver returned a different size or resolution.",
+        )),
+        _ => Err(unexpected_driver_reply()),
+    }
+}
+
 fn unexpected_driver_reply() -> io::Error {
     io::Error::other("The scanner driver replied to a different operation.")
+}
+
+fn read_carrier(installed: &driver_packages::Installed, location: &str) -> io::Result<Carrier> {
+    let carrier = Carrier::from_gate(read_rps_status(installed, location)?);
+    if carrier == Carrier::MountedSlide && !installed.supports_mounted_slide() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Mounted slide detected. Update the reflecta driver in Scanner drivers.",
+        ));
+    }
+    Ok(carrier)
+}
+
+fn read_rps_status(installed: &driver_packages::Installed, location: &str) -> io::Result<[u8; 8]> {
+    match driver_call(installed, location, DriverCommand::Status)?.0 {
+        DriverReply::Status { raw } => Ok(raw),
+        _ => Err(unexpected_driver_reply()),
+    }
 }
 
 fn driver_call(
@@ -607,35 +977,19 @@ fn driver_call(
     location: &str,
     operation: DriverCommand,
 ) -> io::Result<(DriverReply, Vec<u8>)> {
-    use std::process::{Command, Stdio};
     let _operation = DEVICE_OPERATIONS.claim(Some(location))?;
-    let mut request = serde_json::to_vec(&worker::Request {
-        protocol: worker::PROTOCOL,
-        location,
-        operation,
-    })
-    .map_err(io::Error::other)?;
-    request.push(b'\n');
-    let mut child = Command::new(installed.verified_executable()?)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let sent = child
-        .stdin
-        .take()
-        .expect("piped driver request")
-        .write_all(&request);
-    let output = child.wait_with_output()?;
-    sent?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "The scanner driver stopped with {}.",
-            output.status
-        )));
-    }
-    let (reply, plane) = worker::decode_reply(&output.stdout)?;
-    Ok((reply, plane.to_vec()))
+    let mut output = worker_process::exchange(
+        installed.verified_executable()?,
+        &worker::Request {
+            protocol: worker::PROTOCOL,
+            location,
+            operation,
+        },
+    )?;
+    let (reply, plane) = worker::decode_reply(&output)?;
+    let start = output.len() - plane.len();
+    output.drain(..start);
+    Ok((reply, output))
 }
 
 pub fn inspect_scanner(location: &str) -> io::Result<ScannerSelection> {
@@ -652,15 +1006,6 @@ pub fn inspect_scanner(location: &str) -> io::Result<ScannerSelection> {
     ScannerSelection::connect(&candidate)
 }
 
-fn open_rps(location: Option<&str>) -> io::Result<reflecta_rps10m::transport::IdentifiedScanner> {
-    use reflecta_rps10m::transport::Scanner;
-    match location {
-        Some(address) => Scanner::open_at(address),
-        None => Scanner::open_unique(),
-    }?
-    .identify()
-}
-
 /// Scan the current film gate and publish a new, sample-verified archival TIFF.
 pub fn scan_rps10m(path: &Path) -> io::Result<ExportReport> {
     scan_rps10m_with_focus(path, None)
@@ -674,13 +1019,47 @@ pub fn scan_rps_at(
     path: &Path,
     focus: Option<u8>,
 ) -> io::Result<ExportReport> {
-    let output = prepare_output(path)?;
-    let capture = capture_rps(location, focus)?;
-    write_capture(&capture, path, output)
+    scan_reflecta(location, path, false, focus, ScanOptions::default())
+}
+
+/// Require an explicit medium for unattended scans. Reject unsupported combinations before USB.
+pub fn scan_reflecta(
+    location: Option<&str>,
+    path: &Path,
+    mounted: bool,
+    focus: Option<u8>,
+    options: ScanOptions,
+) -> io::Result<ExportReport> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if mounted && focus.is_some() {
+        return Err(invalid(
+            "Mounted slides do not accept a manual focus value.",
+        ));
+    }
+    if options.slide_exposure_percent.is_some() && !mounted {
+        return Err(invalid("Relative exposure requires a mounted slide."));
+    }
+    let settings = reflecta_rps10m::controls::Settings {
+        resolution_ppi: options.resolution_ppi,
+        relative_exposure_percent: options.slide_exposure_percent.unwrap_or(100),
+        ..Default::default()
+    };
+    settings.validate(mounted, focus)?;
+    ensure_tiff_destination(path)?;
+    let scanner = select_scanner(Driver::ReflectaRps10m, location)?;
+    if scanner.is_mounted_slide() != mounted {
+        return Err(invalid(if mounted {
+            "The reflecta did not report a mounted slide."
+        } else {
+            "Mounted slide detected. Use --mounted-slide or set mounted_slide to true without a focus value."
+        }));
+    }
+    scanner.scan_with_options(path, focus, options)
 }
 
 fn write_capture(
     capture: &reflecta_rps10m::acquisition::CurrentFrame,
+    recipe: &Recipe,
     path: &Path,
     output: tempfile::NamedTempFile,
 ) -> io::Result<ExportReport> {
@@ -689,6 +1068,8 @@ fn write_capture(
         path,
         FrameOrigin::NativeRps {
             dpi: capture.dpi,
+            mounted_slide: recipe.carrier == Carrier::MountedSlide,
+            recipe: Some(recipe),
             shading: capture.shading.as_ref(),
             focus: capture.focus.as_ref(),
         },
@@ -734,7 +1115,7 @@ fn pixel_area(area: ScanArea, ppi: u32, width: u32, height: u32) -> io::Result<P
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Choose a nonempty scan area inside the film gate.",
+            "Choose a nonempty crop within the selected scan area.",
         ));
     }
     Ok(PixelArea {
@@ -773,6 +1154,7 @@ fn crop_frame(frame: &RawFrame, area: &PixelArea) -> io::Result<RawFrame> {
 
 fn write_cropped_capture(
     capture: &reflecta_rps10m::acquisition::CurrentFrame,
+    recipe: &Recipe,
     area: PixelArea,
     path: &Path,
     output: tempfile::NamedTempFile,
@@ -787,20 +1169,14 @@ fn write_cropped_capture(
         path,
         FrameOrigin::NativeRps {
             dpi: capture.dpi,
+            mounted_slide: recipe.carrier == Carrier::MountedSlide,
+            recipe: Some(recipe),
             shading: shading.as_ref(),
             focus: capture.focus.as_ref(),
         },
         Some(SourceCrop::new(area, &capture.frame)),
         output,
     )
-}
-
-fn capture_rps(
-    location: Option<&str>,
-    focus: Option<u8>,
-) -> io::Result<reflecta_rps10m::acquisition::CurrentFrame> {
-    let _operation = DEVICE_OPERATIONS.claim(location)?;
-    reflecta_rps10m::acquisition::capture_current_frame_with_focus(open_rps(location)?, focus)
 }
 
 fn reduce_preview(frame: &RawFrame) -> io::Result<RawFrame> {
@@ -850,8 +1226,8 @@ pub fn film_status_rps10m() -> io::Result<[u8; 8]> {
 }
 
 pub fn film_status_at(location: Option<&str>) -> io::Result<[u8; 8]> {
-    let _operation = DEVICE_OPERATIONS.claim(location)?;
-    open_rps(location)?.film_status()
+    let (candidate, installed) = select_package(Driver::ReflectaRps10m, location)?;
+    read_rps_status(&installed, &candidate.location)
 }
 
 #[derive(Debug, Serialize)]
@@ -896,23 +1272,7 @@ pub fn focus_rps10m(position: Option<u8>) -> io::Result<FocusReport> {
     focus_rps_at(None, position)
 }
 pub fn focus_rps_at(location: Option<&str>, position: Option<u8>) -> io::Result<FocusReport> {
-    let _operation = DEVICE_OPERATIONS.claim(location)?;
-    let scanner = open_rps(location)?;
-    let focus = match position {
-        Some(value) => scanner.set_focus(value)?,
-        None => scanner.focus_status()?,
-    };
-    Ok(focus.into())
-}
-
-impl FilmDirection {
-    fn driver(self) -> reflecta_rps10m::film_transport::FilmDirection {
-        use reflecta_rps10m::film_transport::FilmDirection as D;
-        match self {
-            Self::Next => D::Next,
-            Self::Previous => D::Previous,
-        }
-    }
+    select_scanner(Driver::ReflectaRps10m, location)?.focus(position)
 }
 
 pub fn nudge_rps10m(direction: FilmDirection) -> io::Result<NudgeReport> {
@@ -933,18 +1293,7 @@ pub fn nudge_rps_at(
             "Choose at least one fine-positioning step.",
         ));
     }
-    let _operation = DEVICE_OPERATIONS.claim(location)?;
-    let scanner = open_rps(location)?;
-    let step = scanner
-        .nudge_film_steps(direction.driver(), steps)
-        .map_err(io::Error::other)?;
-    Ok(NudgeReport {
-        direction,
-        steps,
-        nominal_step_mm: reflecta_rps10m::film_nudge::NOMINAL_STEP_MM,
-        status_before: step.status_before,
-        status_after: step.status_after,
-    })
+    select_scanner(Driver::ReflectaRps10m, location)?.nudge(direction, steps)
 }
 
 /// Issue one directional movement and report the device's raw status observations.
@@ -952,20 +1301,23 @@ pub fn move_rps10m(direction: FilmDirection) -> io::Result<FilmMove> {
     move_rps_at(None, direction)
 }
 pub fn move_rps_at(location: Option<&str>, direction: FilmDirection) -> io::Result<FilmMove> {
-    let _operation = DEVICE_OPERATIONS.claim(location)?;
-    let scanner = open_rps(location)?;
-    let receipt = scanner
-        .move_film(direction.driver())
-        .map_err(io::Error::other)?;
-    Ok(FilmMove {
-        direction,
-        expected_index_reported: receipt.expected_index_reported(),
-        status_before: receipt.status_before,
-        status_after: receipt.status_after,
-    })
+    select_scanner(Driver::ReflectaRps10m, location)?.move_film(direction)
 }
 
-fn prepare_output(path: &Path) -> io::Result<tempfile::NamedTempFile> {
+/// A deleted or moved archive can leave a recipe behind. A new scan must
+/// never inherit that recipe, even if it happens to contain identical samples.
+pub fn tiff_destination_available(path: &Path) -> io::Result<bool> {
+    for candidate in [path, &repair::sidecar_path(path)] {
+        match candidate.symlink_metadata() {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+fn ensure_tiff_destination(path: &Path) -> io::Result<()> {
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -976,7 +1328,36 @@ fn prepare_output(path: &Path) -> io::Result<tempfile::NamedTempFile> {
             "Choose a .tif or .tiff filename.",
         ));
     }
+    if !tiff_destination_available(path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "The output TIFF or its repair file already exists. Choose a new name.",
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_output(path: &Path) -> io::Result<tempfile::NamedTempFile> {
+    ensure_tiff_destination(path)?;
     prepare_output_file(path)
+}
+
+fn publish_tiff(file: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    let _guard = repair::SIDECAR_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ensure_tiff_destination(path)?;
+    file.persist_noclobber(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Keep all TIFF directories and tags when duplicating the archive.
+pub fn copy_archive(source: &Path, destination: &Path) -> io::Result<()> {
+    let mut temporary = prepare_output(destination)?;
+    let mut input = File::open(source)?;
+    io::copy(&mut input, &mut temporary)?;
+    temporary.as_file().sync_all()?;
+    publish_tiff(temporary, destination)
 }
 
 fn prepare_output_file(path: &Path) -> io::Result<tempfile::NamedTempFile> {
@@ -1025,9 +1406,8 @@ fn generated_tiff(path: &Path) -> bool {
     else {
         return false;
     };
-    decoder
-        .get_tag_ascii_string(Tag::ImageDescription)
-        .is_ok_and(|value| value.lines().next() == Some(GENERATED_BY))
+    image_description(&mut decoder)
+        .is_some_and(|value| value.lines().next() == Some(GENERATED_BY))
         // v0.1.0 stored only the writer's name and version.
         || decoder.get_tag_ascii_string(Tag::Software).is_ok_and(|value| {
             value.strip_prefix("SilverCraft ").is_some_and(|version| {
@@ -1035,6 +1415,54 @@ fn generated_tiff(path: &Path) -> bool {
                 parts.len() == 3 && parts.iter().all(|part| part.parse::<u32>().is_ok())
             })
         })
+}
+
+const MOUNTED_SLIDE: &str = "SilverCraft carrier: mounted-slide";
+const MAX_DESCRIPTION_BYTES: u64 = 64 * 1024;
+
+fn image_description(reader: &mut Decoder<File>) -> Option<String> {
+    // Check the count before the TIFF decoder allocates the ASCII value.
+    let entry = reader.image_ifd().find_entry(Tag::ImageDescription)?;
+    if entry.field_type() != tiff::tags::Type::ASCII || entry.count() > MAX_DESCRIPTION_BYTES {
+        return None;
+    }
+    reader.get_tag_ascii_string(Tag::ImageDescription).ok()
+}
+
+fn has_mounted_slide_marker(description: &str) -> bool {
+    let mut lines = description.lines();
+    if lines.next() != Some(GENERATED_BY) {
+        return false;
+    }
+    let mut carriers = lines.filter(|line| line.starts_with("SilverCraft carrier:"));
+    carriers.next() == Some(MOUNTED_SLIDE) && carriers.next().is_none()
+}
+
+fn append_carrier(description: &mut String, mounted_slide: bool) {
+    if mounted_slide {
+        description.push('\n');
+        description.push_str(MOUNTED_SLIDE);
+    }
+}
+
+pub fn is_synthetic_tiff(path: &Path) -> bool {
+    let Ok(mut reader) = File::open(path).and_then(|f| Decoder::new(f).map_err(io::Error::other))
+    else {
+        return false;
+    };
+    image_description(&mut reader)
+        .is_some_and(|text| text.to_ascii_lowercase().contains("synthetic"))
+}
+
+/// Read only the primary TIFF metadata. Missing or ambiguous carrier data is unknown.
+pub fn is_mounted_slide_tiff(path: &Path) -> bool {
+    let Ok(mut reader) =
+        File::open(path).and_then(|file| Decoder::new(file).map_err(io::Error::other))
+    else {
+        return false;
+    };
+    matches!(reader.colortype(), Ok(ColorType::RGB(16)))
+        && image_description(&mut reader).is_some_and(|text| has_mounted_slide_marker(&text))
 }
 
 /// Open an RGB16 TIFF, any tagged infrared plane, and optional display calibration.
@@ -1058,20 +1486,17 @@ pub fn open_rgb16_tiff_with_shading(
             let mut lines = description.lines();
             lines.next() == Some(GENERATED_BY) && lines.any(|line| line == INFRARED_LINK)
         });
-    if has_ir {
-        let total_size = packed_plane_size(width, height, 4).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Choose RGB16 and infrared16 planes totaling at most 1 GiB.",
-            )
-        })?;
-        let mut limits = Limits::default();
-        // The decoder uses this limit for TIFF tag values as well as pixels.
-        limits.decoding_buffer_size = limits
-            .decoding_buffer_size
-            .max((total_size - total_size / 4) as usize);
-        decoder = decoder.with_limits(limits);
+    if has_ir && packed_plane_size(width, height, 4).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Choose RGB16 and infrared16 planes totaling at most 1 GiB.",
+        ));
     }
+    let mut limits = Limits::default();
+    limits.decoding_buffer_size = limits
+        .decoding_buffer_size
+        .max(width as usize * height as usize * 6);
+    decoder = decoder.with_limits(limits);
     let DecodingResult::U16(pixels) = decoder.read_image().map_err(io::Error::other)? else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1132,6 +1557,8 @@ fn next_infrared_image(decoder: &mut Decoder<File>, dimensions: (u32, u32)) -> i
 }
 
 const RPS_DESCRIPTION: &str = "Reflecta RPS 10M family, model 0x0048, firmware 1.70. Native SilverCraft USB capture at 1250 pixels per inch. Top-down scanner-native transmission RGB16, uncorrected by the host. No inversion or assigned color profile.";
+const RPS_SLIDE_DESCRIPTION: &str = "Reflecta RPS 10M family, model 0x0048, firmware 1.70. Native SilverCraft USB capture of a mounted slide. Top-down scanner-native transmission RGB16 without host correction, inversion or an assigned color profile.";
+const EPSON_PAPER_DESCRIPTION: &str = "Epson V850 / GT-X980, firmware 1.11. Native SilverCraft USB capture of a reflective original on glass. Top-down RGB16 with scanner initialization defaults and no host correction.";
 const EPSON_DESCRIPTION: &str = "Epson V850 / GT-X980, firmware 1.11. Native SilverCraft USB capture from the dry film holder. Top-down scanner-native transmission RGB16, uncorrected by the host.";
 
 // Private TIFF BYTE tag 65023. Format 1 starts with the magic and version below,
@@ -1175,10 +1602,23 @@ fn write_staged_tiff(
 ) -> io::Result<ExportReport> {
     let (source, description, provenance) = match origin {
         FrameOrigin::SyntheticReplay => ("synthetic-replay", REPLAY_DESCRIPTION, None),
+        FrameOrigin::Derived {
+            kind, description, ..
+        } => (kind, description, None),
+        FrameOrigin::NativeRps { dpi, .. } if dpi != 1250 => (
+            "reflecta-rps10m-usb",
+            RPS_SLIDE_DESCRIPTION,
+            Some(RPS_SLIDE_DESCRIPTION),
+        ),
         FrameOrigin::NativeRps { .. } => (
             "reflecta-rps10m-usb",
             RPS_DESCRIPTION,
             Some(RPS_DESCRIPTION),
+        ),
+        FrameOrigin::NativeEpson { recipe, .. } if recipe.carrier == Carrier::EpsonReflective => (
+            "epson-v850-reflective-usb",
+            EPSON_PAPER_DESCRIPTION,
+            Some(EPSON_PAPER_DESCRIPTION),
         ),
         FrameOrigin::NativeEpson { .. } => {
             ("epson-v850-usb", EPSON_DESCRIPTION, Some(EPSON_DESCRIPTION))
@@ -1225,6 +1665,17 @@ fn write_staged_tiff(
         None => description.to_owned(),
     };
     let mut description = format!("{GENERATED_BY}\n{details}");
+    if let FrameOrigin::NativeRps { mounted_slide, .. } = origin {
+        append_carrier(&mut description, mounted_slide);
+    }
+    let recipe = match origin {
+        FrameOrigin::NativeEpson { recipe, .. } => Some(recipe),
+        FrameOrigin::NativeRps { recipe, .. } => recipe,
+        _ => None,
+    };
+    if let Some(request) = recipe {
+        recipes::append_request(&mut description, request)?;
+    }
     if let Some(SourceCrop {
         area,
         width,
@@ -1248,14 +1699,20 @@ fn write_staged_tiff(
         description.push_str(INFRARED_LINK);
     }
     let shading_bytes = match origin {
-        FrameOrigin::NativeRps {
+        FrameOrigin::Derived {
+            shading: Some(shading),
+            ..
+        }
+        | FrameOrigin::NativeRps {
             shading: Some(shading),
             ..
         } if shading.columns().len() == frame.width() as usize => Some(encode_shading_tag(shading)),
         _ => None,
     };
     let (unit, resolution) = match origin {
-        FrameOrigin::NativeRps { dpi, .. } | FrameOrigin::NativeEpson { dpi } => (2, dpi),
+        FrameOrigin::Derived { dpi: Some(dpi), .. }
+        | FrameOrigin::NativeRps { dpi, .. }
+        | FrameOrigin::NativeEpson { dpi, .. } => (2, dpi),
         _ => (1, 1),
     };
     let physical_size = (unit == 2).then(|| PhysicalSize {
@@ -1327,7 +1784,7 @@ fn write_staged_tiff(
     }
     // Close the reader before publication, including on Windows.
     drop(decoder);
-    file.persist_noclobber(path).map_err(|error| error.error)?;
+    publish_tiff(file, path)?;
     Ok(ExportReport {
         source,
         provenance,
@@ -1338,6 +1795,7 @@ fn write_staged_tiff(
         verified_rgb_samples: frame.samples().len(),
         verified_ir_samples: infrared.map(<[u16]>::len),
         focus,
+        recipe: recipe.cloned(),
     })
 }
 
@@ -1413,6 +1871,142 @@ fn verify_tiff_samples<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_loaded_strip_enables_motion_or_manual_focus() {
+        for (raw, expected) in [
+            (worker::MOUNTED_STATUS, Carrier::MountedSlide),
+            (worker::MOUNTED_AFTER_SCAN_STATUS, Carrier::MountedSlide),
+            (worker::EMPTY_STATUS, Carrier::Empty),
+            (worker::EMPTY_AFTER_SCAN_STATUS, Carrier::Empty),
+            (worker::LEFT_EXIT_STATUS, Carrier::ExitGate),
+            (worker::STARTUP_STATUS, Carrier::StripStarting),
+            ([0, 0, 0, 1, 30, 0, 0x4d, 1], Carrier::RestartRequired),
+            ([0, 0, 0, 2, 0x50, 0, 1, 1], Carrier::Unknown),
+            ([0, 0, 0, 0, 30, 0, 0x0d, 1], Carrier::FilmStrip),
+        ] {
+            let carrier = Carrier::from_gate(raw);
+            assert_eq!(carrier, expected);
+            let capabilities = carrier.capabilities();
+            let strip = carrier == Carrier::FilmStrip;
+            assert_eq!(capabilities.manual_focus, strip);
+            assert_eq!(capabilities.frame_transport, strip);
+            assert_eq!(capabilities.fine_transport, strip);
+            assert_eq!(carrier.rps_capture(Some(15)).is_ok(), strip);
+            assert_eq!(capabilities.capture, carrier.rps_capture(None).is_ok());
+            assert_eq!(
+                matches!(carrier.rps_capture(None), Ok(DriverCommand::CaptureMounted)),
+                carrier == Carrier::MountedSlide
+            );
+        }
+        assert!(
+            Carrier::RestartRequired
+                .rps_capture(None)
+                .unwrap_err()
+                .to_string()
+                .contains("0x4d")
+        );
+    }
+
+    #[test]
+    fn new_archive_never_inherits_a_stray_repair_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.tiff");
+        export_replay(&source).unwrap();
+        let target = dir.path().join("next.tiff");
+        let pending = prepare_output(&target).unwrap();
+        let orphan = repair::sidecar_path(&target);
+        fs::write(&orphan, b"preserve").unwrap();
+        assert_eq!(
+            publish_tiff(pending, &target).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            copy_archive(&source, &target).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            scan_epson_v850_at(None, &target, 300).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&orphan).unwrap(), b"preserve");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn cold_start_retries_only_the_interface_race() {
+        let mut calls = 0;
+        identify_when_ready(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::other("interface not found"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        assert!(
+            identify_when_ready::<()>(|| {
+                calls += 1;
+                Err(io::Error::other("transfer timeout"))
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
+        assert!(button_key("04b8:0151", Some("  ")).is_none());
+    }
+
+    #[test]
+    fn epson_worker_must_return_the_requested_raster_and_resolution() {
+        let make_reply = |width: u32, height: u32, resolution_ppi: u32| {
+            let mut bytes = serde_json::to_vec(&EpsonReply::Capture {
+                width,
+                height,
+                resolution_ppi,
+            })
+            .unwrap();
+            bytes.push(b'\n');
+            bytes.resize(bytes.len() + (width * height * 6) as usize, 0);
+            bytes
+        };
+        let mut bytes = make_reply(416, 508, 150);
+        let last = bytes.len() - 2;
+        bytes[last..].copy_from_slice(&0xabcd_u16.to_le_bytes());
+        assert_eq!(
+            decode_epson_capture(&bytes, 150, Carrier::EpsonHolder)
+                .unwrap()
+                .samples()
+                .last(),
+            Some(&0xabcd)
+        );
+        assert!(decode_epson_capture(&bytes, 300, Carrier::EpsonHolder).is_err());
+        assert!(
+            decode_epson_capture(&make_reply(416, 508, 300), 150, Carrier::EpsonHolder).is_err()
+        );
+        assert!(
+            decode_epson_capture(&make_reply(508, 416, 150), 150, Carrier::EpsonHolder).is_err()
+        );
+        bytes.pop();
+        assert!(decode_epson_capture(&bytes, 150, Carrier::EpsonHolder).is_err());
+    }
+
+    #[test]
+    fn series_keeps_exclusive_access_between_commands() {
+        let slots = DeviceOperations(Mutex::new(Vec::new()));
+        let session = slots.claim_series("bus:1").unwrap();
+        assert!(slots.claim(Some("bus:1")).is_ok());
+        assert!(slots.claim_series("bus:1").is_err());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(slots.claim(Some("bus:1")).is_err());
+                assert!(slots.claim(Some("bus:2")).is_ok());
+            });
+        });
+        drop(session);
+        assert!(slots.claim_series("bus:1").is_ok());
+    }
 
     #[test]
     fn distinct_usb_locations_can_run_at_the_same_time() {
@@ -1600,6 +2194,37 @@ mod tests {
     }
 
     #[test]
+    fn carrier_requires_an_exact_generated_primary_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-slide.tiff");
+        assert!(!is_mounted_slide_tiff(&path));
+        let marked = format!("{GENERATED_BY}\nSynthetic fixture.\n{MOUNTED_SLIDE}");
+        for text in [
+            format!("External TIFF\n{MOUNTED_SLIDE}"),
+            format!("{GENERATED_BY}\nNotes: {MOUNTED_SLIDE}"),
+            format!("{marked} holder"),
+            format!("{marked}\nSilverCraft carrier: strip"),
+            format!("{marked}\n{}", "x".repeat(MAX_DESCRIPTION_BYTES as usize)),
+        ] {
+            let mut writer = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
+            let mut primary = writer.new_image::<colortype::RGB16>(1, 1).unwrap();
+            primary
+                .encoder()
+                .write_tag(Tag::ImageDescription, text.as_str())
+                .unwrap();
+            primary.write_data(&[10, 20, 30]).unwrap();
+            let mut secondary = writer.new_image::<colortype::Gray16>(1, 1).unwrap();
+            secondary
+                .encoder()
+                .write_tag(Tag::ImageDescription, marked.as_str())
+                .unwrap();
+            secondary.write_data(&[40]).unwrap();
+            drop(writer);
+            assert!(!is_mounted_slide_tiff(&path));
+        }
+    }
+
+    #[test]
     fn shading_roundtrips_without_changing_samples_or_provenance() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("synthetic-native-fixture.tif");
@@ -1611,12 +2236,15 @@ mod tests {
             &path,
             FrameOrigin::NativeRps {
                 dpi: 1250,
+                mounted_slide: false,
+                recipe: None,
                 shading: Some(&shading),
                 focus: None,
             },
         )
         .unwrap();
         assert_eq!(report.provenance, Some(RPS_DESCRIPTION));
+        assert!(!is_mounted_slide_tiff(&path));
         let geometry = report.physical_size.unwrap();
         assert_eq!(geometry.resolution_ppi, 1250);
         assert!((geometry.width_mm - 0.04064).abs() < 1e-8);

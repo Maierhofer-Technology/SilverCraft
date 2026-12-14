@@ -1,7 +1,7 @@
 //! Two measured INQUIRY allocations and their shared bridge transfers.
 use crate::{
     inquiry::OBSERVED_HEADER,
-    transport::{Observation, Transport},
+    transport::{HIGH_RES_COMPLETION, HIGH_RES_CONTROL, Observation, Transport},
 };
 use std::{
     io, thread,
@@ -28,6 +28,11 @@ pub(crate) fn poll_completion_status(
     usb: &mut impl Transport,
     deadline: Duration,
 ) -> io::Result<(u8, usize, Duration)> {
+    let (deadline, control) = if usb.high_resolution_active() {
+        (HIGH_RES_COMPLETION, HIGH_RES_CONTROL)
+    } else {
+        (deadline, Duration::from_secs(1))
+    };
     let started = Instant::now();
     let mut reads = 0;
     while reads < MAX_STATUS_READS {
@@ -37,7 +42,7 @@ pub(crate) fn poll_completion_status(
             break;
         }
         reads += 1;
-        let status = usb.read_status(remaining.min(Duration::from_secs(1)))?;
+        let status = usb.read_status(remaining.min(control))?;
         let elapsed = started.elapsed();
         if elapsed > deadline {
             return Err(io::Error::new(

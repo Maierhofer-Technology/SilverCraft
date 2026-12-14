@@ -7,6 +7,8 @@ use std::{
 
 use tiff::{decoder::Decoder, tags::Tag};
 
+use crate::repair::{Recipe, SIDECAR_WRITE, read_sidecar, sidecar_path};
+
 const ANALOG_DATE: &str = "Analog capture date (approximate): ";
 const DESCRIPTION: u16 = 270;
 const EXIF_IFD: u16 = 34665;
@@ -223,14 +225,57 @@ pub fn edit_archive_frame(
     }
     drop(original);
     if rename {
-        staged
-            .persist_noclobber(destination)
-            .map_err(|error| error.error)?;
+        let _repairs = SIDECAR_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let old_edits = sidecar_path(source);
+        let new_edits = sidecar_path(destination);
+        // Even a frame without edits must not inherit an unrelated recipe.
+        for path in [destination, new_edits.as_path()] {
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "The destination TIFF or repair file already exists.",
+                    ));
+                }
+            }
+        }
+        let edits = read_sidecar(&old_edits)?;
+        if let Some(bytes) = &edits {
+            // Validate ownership before moving anything with a matching name.
+            Recipe::decode(bytes, &crate::open_rgb16_tiff(source)?)?;
+            let mut copy = tempfile::NamedTempFile::new_in(folder)?;
+            copy.write_all(bytes)?;
+            copy.as_file().sync_all()?;
+            copy.persist_noclobber(&new_edits)
+                .map_err(|error| error.error)?;
+        }
+        if let Err(error) = staged.persist_noclobber(destination) {
+            if edits.is_some() && read_sidecar(&new_edits)? == edits {
+                fs::remove_file(&new_edits)?;
+            }
+            return Err(error.error);
+        }
+        let current = source.symlink_metadata()?;
+        if !current.is_file()
+            || current.len() != before.len()
+            || current.modified().ok() != before.modified().ok()
+            || read_sidecar(&old_edits)? != edits
+            || read_sidecar(&new_edits)? != edits
+        {
+            return Err(io::Error::other(
+                "The TIFF or repair file changed during the rename. Both TIFFs were kept.",
+            ));
+        }
         if let Err(error) = fs::remove_file(source) {
             return Err(io::Error::other(format!(
                 "Wrote {}, but could not remove the original: {error}",
                 destination.display()
             )));
+        }
+        if edits.is_some() {
+            fs::remove_file(old_edits)?;
         }
     } else {
         staged.persist(destination).map_err(|error| error.error)?;
@@ -448,5 +493,57 @@ mod tests {
         .unwrap();
         assert_eq!(analog_date(&after).as_deref(), Some("1988-09"));
         assert_eq!(crate::project_frames(dir.path()).unwrap(), [after]);
+    }
+
+    #[test]
+    fn rename_keeps_saved_repairs_attached_and_rejects_late_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = dir.path().join("before.tiff");
+        let after = dir.path().join("after.tiff");
+        export_replay(&before).unwrap();
+        let frame = open_rgb16_tiff(&before).unwrap();
+        let mut recipe = Recipe::default();
+        recipe
+            .stroke(crate::repair::Brush::Heal, 2, vec![[40, 100]])
+            .unwrap();
+        recipe.save(&before, &frame).unwrap();
+        let saved = fs::read(sidecar_path(&before)).unwrap();
+        let date = AnalogDate::parse("1988", "").unwrap();
+        edit_archive_frame(&before, &after, Some(date)).unwrap();
+        assert_eq!(analog_date(&after).as_deref(), Some("1988"));
+        assert_eq!(fs::read(sidecar_path(&after)).unwrap(), saved);
+        assert!(!sidecar_path(&before).exists());
+        let moved = Recipe::load(&after, &open_rgb16_tiff(&after).unwrap()).unwrap();
+        assert_eq!(
+            moved.render(&frame).unwrap().mask,
+            recipe.render(&frame).unwrap().mask
+        );
+        assert!(Recipe::default().save(&before, &frame).is_err());
+        assert!(!sidecar_path(&before).exists());
+    }
+
+    #[test]
+    fn rename_refuses_unrelated_or_conflicting_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = dir.path().join("before.tiff");
+        let after = dir.path().join("after.tiff");
+        export_replay(&before).unwrap();
+        let original = fs::read(&before).unwrap();
+        fs::write(sidecar_path(&after), b"already exists").unwrap();
+        assert_eq!(
+            edit_archive_frame(&before, &after, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(sidecar_path(&after)).unwrap(), b"already exists");
+        assert!(!after.exists());
+        fs::write(sidecar_path(&before), b"unrelated").unwrap();
+        let other = dir.path().join("other.tiff");
+        assert!(edit_archive_frame(&before, &other, None).is_err());
+        assert_eq!(fs::read(sidecar_path(&before)).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&before).unwrap(), original);
+        assert!(!other.exists());
+        assert!(!sidecar_path(&other).exists());
     }
 }

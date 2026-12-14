@@ -7,14 +7,7 @@ use crate::{
     transport::{IdentifiedScanner, Transport},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct FocusStatus {
-    /// A newly advanced strip can report zero before focus has been set.
-    pub current: u8,
-    pub minimum: u8,
-    pub maximum: u8,
-    pub relative_index: u8,
-}
+pub use crate::protocol::focus::{FocusStatus, FocusVerification};
 
 impl FocusStatus {
     pub(crate) fn from_loaded(raw: &[u8; 8]) -> io::Result<Self> {
@@ -25,26 +18,6 @@ impl FocusStatus {
             maximum: raw[4],
             relative_index: raw[2],
         })
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct FocusVerification {
-    pub requested: u8,
-    pub before_scan: FocusStatus,
-    /// A failure here preserves the finished image for the caller.
-    pub after_scan: Result<FocusStatus, String>,
-    pub release_warning: Option<String>,
-}
-
-impl FocusVerification {
-    /// The scanner reported the requested position at both sample times on the same frame.
-    pub fn matched_before_and_after(&self) -> bool {
-        self.before_scan.current == self.requested
-            && self.after_scan.as_ref().is_ok_and(|after| {
-                after.current == self.requested
-                    && after.relative_index == self.before_scan.relative_index
-            })
     }
 }
 

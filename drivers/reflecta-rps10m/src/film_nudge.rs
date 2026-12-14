@@ -8,10 +8,7 @@ use crate::{
     transport::{IdentifiedScanner, Transport},
 };
 
-/// Nominal mechanical travel requested by one motor step, in millimeters.
-pub const NOMINAL_STEP_MM: f64 = 25.4 / 240.0;
-/// Largest nonzero count representable by one fine-positioning request.
-pub const MAX_NUDGE_STEPS: u8 = u8::MAX;
+pub use crate::protocol::film_nudge::{MAX_NUDGE_STEPS, NOMINAL_STEP_MM};
 
 /// The scanner acknowledged the requested steps and reported the same loaded
 /// strip index. Check the physical placement before requesting another move.
@@ -37,11 +34,30 @@ impl IdentifiedScanner {
         direction: FilmDirection,
         steps: u8,
     ) -> Result<NudgeReceipt, FilmTransportError> {
+        self.nudge_steps(direction, steps, None)
+    }
+
+    /// Check the caller's expected index in this claim immediately before moving.
+    pub fn nudge_from(
+        self,
+        expected_index: u8,
+        direction: FilmDirection,
+        steps: u8,
+    ) -> Result<NudgeReceipt, FilmTransportError> {
+        self.nudge_steps(direction, steps, Some(expected_index))
+    }
+
+    fn nudge_steps(
+        self,
+        direction: FilmDirection,
+        steps: u8,
+        expected_index: Option<u8>,
+    ) -> Result<NudgeReceipt, FilmTransportError> {
         require_step_count(steps).map_err(FilmTransportError::MovementNotRequested)?;
         let mut session = self
             .into_scan_transport()
             .map_err(FilmTransportError::MovementNotRequested)?;
-        let receipt = nudge_loaded_strip(&mut session, direction, steps)?;
+        let receipt = nudge_loaded_strip(&mut session, direction, steps, expected_index)?;
         session
             .release()
             .map_err(|cause| FilmTransportError::MovementUnconfirmed {
@@ -53,7 +69,7 @@ impl IdentifiedScanner {
     }
 }
 
-fn require_step_count(steps: u8) -> io::Result<()> {
+pub(crate) fn require_step_count(steps: u8) -> io::Result<()> {
     if steps > 0 {
         return Ok(());
     }
@@ -67,11 +83,24 @@ fn nudge_loaded_strip(
     usb: &mut impl Transport,
     direction: FilmDirection,
     steps: u8,
+    expected_index: Option<u8>,
 ) -> Result<NudgeReceipt, FilmTransportError> {
     use FilmTransportError::MovementNotRequested;
+    require_step_count(steps).map_err(MovementNotRequested)?;
     wait_until_ready(usb).map_err(MovementNotRequested)?;
     let before = read_film_status(usb).map_err(MovementNotRequested)?;
     require_loaded_status(&before).map_err(MovementNotRequested)?;
+    if let Some(expected) = expected_index
+        && before[2] != expected
+    {
+        return Err(MovementNotRequested(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Expected strip index {expected}, received {}. Inspect the film position.",
+                before[2]
+            ),
+        )));
+    }
 
     let uncertain = |cause| FilmTransportError::MovementUnconfirmed {
         direction,
@@ -163,7 +192,7 @@ mod tests {
         for (direction, selector) in [(FilmDirection::Next, 0), (FilmDirection::Previous, 1)] {
             for steps in [1, 8, 170, 255] {
                 let mut usb = Fixture::new();
-                let receipt = nudge_loaded_strip(&mut usb, direction, steps).unwrap();
+                let receipt = nudge_loaded_strip(&mut usb, direction, steps, None).unwrap();
                 assert_eq!(
                     receipt,
                     NudgeReceipt {
@@ -190,6 +219,67 @@ mod tests {
     }
 
     #[test]
+    fn guarded_nudge_checks_the_index_immediately_before_one_command() {
+        for (direction, selector) in [(FilmDirection::Next, 0), (FilmDirection::Previous, 1)] {
+            for steps in [1, 8, 255] {
+                let mut usb = Fixture::new();
+                let loaded = [0, 0, 0, 1, 30, 0, 0x0d, 0x17];
+                usb.replies = [loaded; 2].into();
+                let receipt = nudge_loaded_strip(&mut usb, direction, steps, Some(0)).unwrap();
+                assert_eq!(receipt.status_before, loaded);
+                assert_eq!(receipt.status_after, loaded);
+                assert_eq!(
+                    usb.commands,
+                    [
+                        READY.to_vec(),
+                        STATUS.to_vec(),
+                        vec![0xd1, 0, 0, 0, 4, 0, selector, steps, 0, 0],
+                        READY.to_vec(),
+                        STATUS.to_vec()
+                    ]
+                );
+            }
+        }
+        let mut usb = Fixture::new();
+        assert!(matches!(
+            nudge_loaded_strip(&mut usb, FilmDirection::Next, 0, Some(0)),
+            Err(FilmTransportError::MovementNotRequested(_))
+        ));
+        assert!(usb.commands.is_empty());
+        for (raw, expected) in [
+            (LOADED, 1),
+            (crate::worker::MOUNTED_STATUS, 0),
+            (crate::worker::STARTUP_STATUS, 0),
+        ] {
+            let mut usb = Fixture::new();
+            usb.replies[0] = raw;
+            assert!(matches!(
+                nudge_loaded_strip(&mut usb, FilmDirection::Next, 8, Some(expected)),
+                Err(FilmTransportError::MovementNotRequested(_))
+            ));
+            assert_eq!(usb.commands, [READY, STATUS]);
+        }
+    }
+
+    #[test]
+    fn guarded_nudge_does_not_repeat_an_uncertain_command() {
+        for (disconnected, after) in [
+            (true, LOADED),
+            (false, [0, 0, 1, 1, 30, 0, 0x0d, 1]),
+            (false, crate::worker::EMPTY_STATUS),
+        ] {
+            let mut usb = Fixture::new();
+            usb.fail_after_payload = disconnected;
+            usb.replies[1] = after;
+            assert!(matches!(
+                nudge_loaded_strip(&mut usb, FilmDirection::Next, 8, Some(0)),
+                Err(FilmTransportError::MovementUnconfirmed { .. })
+            ));
+            assert_eq!(usb.commands.iter().filter(|cmd| cmd[0] == 0xd1).count(), 1);
+        }
+    }
+
+    #[test]
     fn rejects_zero_as_a_step_count() {
         assert_eq!(
             require_step_count(0).unwrap_err().kind(),
@@ -199,14 +289,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_the_empty_gate_before_sending_a_movement_request() {
-        let mut usb = Fixture::new();
-        usb.replies[0] = [0, 0, 0xe1, 3, 0, 0, 8, 0];
-        assert!(matches!(
-            nudge_loaded_strip(&mut usb, FilmDirection::Next, 1),
-            Err(FilmTransportError::MovementNotRequested(_)),
-        ));
-        assert_eq!(usb.commands, [READY, STATUS]);
+    fn rejects_non_strip_gates_before_sending_a_movement_request() {
+        for status in [
+            crate::worker::LEFT_EXIT_STATUS,
+            crate::worker::MOUNTED_STATUS,
+            crate::worker::MOUNTED_AFTER_SCAN_STATUS,
+            crate::worker::EMPTY_STATUS,
+            crate::worker::EMPTY_AFTER_SCAN_STATUS,
+        ] {
+            for direction in [FilmDirection::Next, FilmDirection::Previous] {
+                let mut usb = Fixture::new();
+                usb.replies[0] = status;
+                assert!(matches!(
+                    nudge_loaded_strip(&mut usb, direction, 1, None),
+                    Err(FilmTransportError::MovementNotRequested(_)),
+                ));
+                assert_eq!(usb.commands, [READY, STATUS]);
+            }
+        }
     }
 
     #[test]
@@ -216,7 +316,7 @@ mod tests {
             usb.fail_after_payload = fail_after_payload;
             usb.replies[1][2] = new_index;
             assert!(matches!(
-                nudge_loaded_strip(&mut usb, FilmDirection::Previous, 8),
+                nudge_loaded_strip(&mut usb, FilmDirection::Previous, 8, None),
                 Err(FilmTransportError::MovementUnconfirmed {
                     direction: FilmDirection::Previous,
                     status_before: LOADED,

@@ -12,6 +12,12 @@ runs:
         INCLUDE_LINT: ${{ inputs.lint }}
         CARGO_TARGET_DIR: ${{ github.workspace }}/target
       run: |
+        # A desktop build may use wire types, never a scanner's USB implementation.
+        packages=$(cargo tree --locked --edges normal --prefix none --format '{p} [{f}]')
+        if grep -E '^(epson-v850|reflecta-rps10m) .*\[[^]]*device' <<< "$packages"; then
+          echo "SilverCraft must load scanner drivers only from installed packages."
+          exit 1
+        fi
         for manifest in Cargo.toml drivers/{scanner-interface,reflecta-rps10m,epson-v850}/Cargo.toml; do
           echo "::group::$manifest"
           if [[ "$INCLUDE_LINT" == true ]]; then
@@ -19,5 +25,8 @@ runs:
             cargo clippy --manifest-path "$manifest" --locked --workspace --all-targets -- -D warnings
           fi
           cargo test --manifest-path "$manifest" --locked --workspace --all-targets
+          if [[ "$manifest" == drivers/epson-v850/* || "$manifest" == drivers/reflecta-rps10m/* ]]; then
+            cargo test --manifest-path "$manifest" --locked --no-default-features --lib
+          fi
           echo "::endgroup::"
         done

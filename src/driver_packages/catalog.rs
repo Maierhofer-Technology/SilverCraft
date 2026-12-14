@@ -136,7 +136,7 @@ impl Catalog {
                     && entry.usb_ids == [driver.usb_id()]
             }) {
                 return Err(invalid(
-                    "The scanner catalog omits or changes a built-in driver identity.",
+                    "The scanner catalog omits or changes a known package identity.",
                 ));
             }
         }

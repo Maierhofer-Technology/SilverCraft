@@ -44,12 +44,40 @@ fn discover_and_export_over_stdio() {
     for name in [
         "inspect_scanner",
         "scan_current_frame",
+        "scan_epson_holder",
+        "scan_epson_print",
         "move_film",
         "focus",
         "nudge_film",
     ] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         let schema = &tool["inputSchema"];
+        if name == "scan_current_frame" {
+            assert!(schema["properties"].get("mounted_slide").is_some());
+            assert_eq!(
+                schema["properties"]["resolution_ppi"]["enum"],
+                json!(silvercraft::recipes::SLIDE_RESOLUTIONS)
+            );
+            assert_eq!(
+                schema["properties"]["exposure_percent"]["enum"],
+                json!([100, 125])
+            );
+        }
+        if name == "scan_epson_holder" {
+            assert_eq!(
+                schema["properties"]["resolution_ppi"]["enum"],
+                json!([150, 300, 600, 1200, 2400, 3200, 4800, 6400])
+            );
+        }
+        if name == "scan_epson_print" {
+            assert_eq!(schema["required"], json!(["filename"]));
+            assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
+            assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(tool["annotations"]["idempotentHint"], false);
+            let description = tool["description"].as_str().unwrap();
+            assert!(description.contains("300 ppi"));
+            assert!(description.contains("113.79 × 165.27 mm"));
+        }
         assert!(
             schema["properties"].get("location").is_some(),
             "{name}: {schema}"
@@ -63,10 +91,52 @@ fn discover_and_export_over_stdio() {
             "{name}: {schema}"
         );
     }
+    let strip = tools.iter().find(|t| t["name"] == "scan_strip").unwrap();
+    assert_eq!(strip["annotations"]["destructiveHint"], true);
+    assert!(strip["description"].as_str().unwrap().contains("leader"));
+    for (offset, parameters) in [
+        json!({"prefix":"strip"}),
+        json!({"prefix":"strip","count":0}),
+        json!({"prefix":"strip","count":5,"until_stop":true}),
+        json!({"prefix":"../escape","until_stop":true}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut args = parameters;
+        args["location"] = json!("invalid-location");
+        let id = offset + 13;
+        send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"scan_strip","arguments":args}}));
+        let result = receive();
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        assert!(
+            !result["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("USB location")
+        );
+    }
+    send(json!({"jsonrpc":"2.0","id":12,"method":"tools/call",
+        "params":{"name":"scan_current_frame","arguments":{"location":"invalid-location",
+        "filename":"unclaimed.tif","mounted_slide":true,"focus":1}}}));
+    let incompatible = receive();
+    assert_eq!(incompatible["result"]["isError"], true);
+    assert!(
+        incompatible["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("manual focus")
+    );
     // An invalid explicit address must never fall back to a real attached scanner.
     for (offset, (name, mut args)) in [
         ("inspect_scanner", json!({})),
         ("scan_current_frame", json!({"filename":"unclaimed.tif"})),
+        (
+            "scan_epson_holder",
+            json!({"filename":"unclaimed.tif","resolution_ppi":600}),
+        ),
+        ("scan_epson_print", json!({"filename":"unclaimed.tif"})),
         ("move_film", json!({"direction":"next"})),
         ("nudge_film", json!({"direction":"previous","steps":1})),
         ("focus", json!({"position":15})),
@@ -74,7 +144,7 @@ fn discover_and_export_over_stdio() {
     .into_iter()
     .enumerate()
     {
-        let id = offset + 6;
+        let id = offset + 20;
         args["location"] = json!("invalid-location");
         send(
             json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),

@@ -1,6 +1,6 @@
 [package]
 name = "silvercraft"
-version = "0.2.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
@@ -9,8 +9,8 @@ description = "A native workspace for preserving film scanner captures"
 
 [dependencies]
 eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "x11"] }
-epson-v850 = { path = "drivers/epson-v850" }
-reflecta-rps10m = { path = "drivers/reflecta-rps10m" }
+epson-v850 = { path = "drivers/epson-v850", default-features = false }
+reflecta-rps10m = { path = "drivers/reflecta-rps10m", default-features = false }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 rmcp = { version = "3", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }
 scanner-interface = { path = "drivers/scanner-interface" }

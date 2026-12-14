@@ -1,13 +1,16 @@
 mod app_update;
+mod capture_preview;
 mod density;
 mod folder;
 mod frame_editor;
-mod naming;
 mod packages;
+mod recipes;
+mod retouch;
 mod ribbon;
 mod series;
 mod settings;
 mod start;
+mod theme;
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, TextureHandle, Ui, pos2, vec2,
@@ -17,8 +20,8 @@ use reflecta_rps10m::film_nudge::{MAX_NUDGE_STEPS, NOMINAL_STEP_MM};
 use ribbon::{Icon, Mode};
 use scanner_interface::{RawFrame, replay_frame};
 use silvercraft::{
-    FilmDirection, FocusReport, NudgeReport, ScanArea, ScanFocusReport, ScanOptions,
-    ScannerCandidate, ScannerSelection, export_replay, open_rgb16_tiff_with_shading,
+    Carrier, FilmDirection, FocusReport, NudgeReport, ScanArea, ScanFocusReport, ScanOptions,
+    ScannerCandidate, ScannerSelection, export_replay, naming, open_rgb16_tiff_with_shading,
     project_frames, scanner_candidates,
 };
 use std::{
@@ -35,7 +38,11 @@ enum Operation {
         path: PathBuf,
         focus: Option<ScanFocusReport>,
     },
+    CaptureReady(Box<capture_preview::Ready>),
     SeriesFinished(series::Outcome),
+    RepairReady(Box<retouch::ResultFrame>),
+    Paired(PathBuf),
+    RepairedCopy(PathBuf),
     DngExported {
         path: PathBuf,
         infrared_in_source: bool,
@@ -46,14 +53,17 @@ enum Operation {
         report: FocusReport,
         requested: Option<u8>,
     },
-    Preview(RawFrame),
+    Preview {
+        frame: RawFrame,
+        carrier: Carrier,
+    },
     Edited {
         count: usize,
         selected: Option<PathBuf>,
         error: Option<String>,
     },
     Inventory(Vec<ScannerCandidate>),
-    Connected(ScannerSelection),
+    Connected(Box<ScannerSelection>),
 }
 
 pub fn launch(paths: Vec<PathBuf>, folder: Option<PathBuf>) -> eframe::Result {
@@ -140,8 +150,215 @@ enum FrameSource {
     Replay,
 }
 
+fn positive_original(carrier: Option<Carrier>) -> bool {
+    matches!(
+        carrier,
+        Some(Carrier::MountedSlide | Carrier::EpsonReflective)
+    )
+}
+
+// Estimate the positive proof once from the original scan. Reuse its lookup
+// tables for every repaired view so local changes cannot shift the whole proof.
+struct FilmProof(Option<[Vec<u8>; 3]>);
+
+impl FilmProof {
+    fn new(invert: bool, limits: [(f32, f32); 3]) -> Self {
+        Self(invert.then(|| {
+            limits.map(|(low, high)| {
+                let range = ((high + 1.0) / (low + 1.0)).ln();
+                (0..=u16::MAX)
+                    .map(|value| {
+                        let density = ((high + 1.0) / (f32::from(value) + 1.0)).ln();
+                        (255.0 * (density / range).clamp(0.0, 1.0).sqrt()) as u8
+                    })
+                    .collect()
+            })
+        }))
+    }
+
+    fn color(&self, x: usize, pixel: [u16; 3], shading: Option<&ShadingCalibration>) -> Color32 {
+        let [r, g, b] = if let Some(table) = &self.0 {
+            let pixel = shading.map_or(pixel, |calibration| calibration.correct_pixel(x, pixel));
+            std::array::from_fn(|c| table[c][usize::from(pixel[c])])
+        } else {
+            pixel.map(|value| (value >> 8) as u8)
+        };
+        Color32::from_rgb(r, g, b)
+    }
+}
+
+#[derive(Clone)]
+struct Histogram {
+    bins: [[usize; 64]; 3],
+    measurements: silvercraft::measurements::Measurements,
+    proof_limits: [(f32, f32); 3],
+    synthetic: bool,
+}
+
+impl Histogram {
+    fn measure(frame: &RawFrame, shading: Option<&ShadingCalibration>) -> Self {
+        let measurements = silvercraft::measurements::measure(frame);
+        let width = frame.width() as usize;
+        let shading = shading.filter(|c| c.columns().len() == width);
+        // Only the film-base estimate uses corrected values. Keep both the
+        // histogram and the numerical table in original sample coordinates.
+        let mut bins = [[0_usize; 64]; 3];
+        let mut proof_bins = [[0_usize; 1024]; 3];
+        for row in frame.samples().chunks_exact(width * 3) {
+            for (x, &pixel) in row.as_chunks::<3>().0.iter().enumerate() {
+                let corrected = if let Some(calibration) = shading {
+                    for (hist, value) in bins.iter_mut().zip(pixel) {
+                        hist[usize::from(value >> 10)] += 1;
+                    }
+                    calibration.correct_pixel(x, pixel)
+                } else {
+                    pixel
+                };
+                for (hist, value) in proof_bins.iter_mut().zip(corrected) {
+                    hist[usize::from(value >> 6)] += 1;
+                }
+            }
+        }
+        if shading.is_none() {
+            for (bins, hist) in bins.iter_mut().zip(&proof_bins) {
+                *bins = std::array::from_fn(|i| hist[i * 16..(i + 1) * 16].iter().sum());
+            }
+        }
+        let n = measurements.pixels;
+        let proof_limits = proof_bins.map(|hist| {
+            let quantile = |target: usize| {
+                let mut sum = 0;
+                let index = hist
+                    .iter()
+                    .position(|v| {
+                        sum += v;
+                        sum > target
+                    })
+                    .unwrap_or(1023);
+                (index * 64 + 32) as f32
+            };
+            let low = quantile(n / 200);
+            (low, quantile(n - 1 - n / 200).max(low + 1.0))
+        });
+        Self {
+            bins,
+            measurements,
+            proof_limits,
+            synthetic: false,
+        }
+    }
+
+    fn channel_table(&self, ui: &mut Ui, colors: [Color32; 3]) {
+        let palette = theme::palette(ui);
+        let channels = self.measurements.channels.each_ref();
+        let rows = [
+            ("Min", channels.map(|c| usize::from(c.min))),
+            ("P1", channels.map(|c| usize::from(c.p01))),
+            ("P50", channels.map(|c| usize::from(c.median))),
+            ("P99", channels.map(|c| usize::from(c.p99))),
+            ("Max", channels.map(|c| usize::from(c.max))),
+            ("At 0", channels.map(|c| c.at_zero)),
+            ("At 65535", channels.map(|c| c.at_full)),
+            ("Distinct", channels.map(|c| c.distinct)),
+        ];
+        let width = ui.available_width();
+        let digits = rows
+            .iter()
+            .flat_map(|(_, row)| row)
+            .max()
+            .unwrap()
+            .to_string()
+            .len();
+        let column = (width - 51.0) / 3.0;
+        // Use a channel switcher instead of rounding or clipping large counts.
+        let compact = column < digits as f32 * 7.0 + 5.0;
+        let labels = ["R", "G", "B"];
+        let id = ui.make_persistent_id("measurement-channel");
+        let mut selected = ui
+            .ctx()
+            .data(|data| data.get_temp::<usize>(id))
+            .unwrap_or(0);
+        if compact {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let button_width = ((width - 6.0) / 3.0).floor();
+                for (i, label) in labels.iter().enumerate() {
+                    if ui
+                        .add_sized(
+                            vec2(button_width, 22.0),
+                            egui::Button::selectable(
+                                selected == i,
+                                RichText::new(*label).strong().color(colors[i]),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        selected = i;
+                        ui.ctx().data_mut(|data| data.insert_temp(id, i));
+                    }
+                }
+            });
+        }
+        let header = if compact { 0.0 } else { 18.0 };
+        let (response, painter) = ui.allocate_painter(
+            vec2(width, header + rows.len() as f32 * 19.0),
+            egui::Sense::hover(),
+        );
+        let rect = response.rect;
+        let right = |i| {
+            rect.right()
+                - 3.0
+                - if compact {
+                    0.0
+                } else {
+                    (2 - i) as f32 * column
+                }
+        };
+        if !compact {
+            for (i, label) in labels.iter().enumerate() {
+                painter.text(
+                    pos2(right(i), rect.top() + header * 0.5),
+                    Align2::RIGHT_CENTER,
+                    label,
+                    FontId::monospace(12.0),
+                    colors[i],
+                );
+            }
+        }
+        for (index, (label, values)) in rows.into_iter().enumerate() {
+            let top = rect.top() + header + index as f32 * 19.0;
+            let y = top + 9.5;
+            let row = Rect::from_min_size(pos2(rect.left(), top), vec2(width, 19.0));
+            if index % 2 == 0 {
+                painter.rect_filled(row, 3.0, palette.canvas);
+            }
+            painter.text(
+                pos2(rect.left() + 3.0, y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(11.0),
+                palette.muted,
+            );
+            for (i, value) in values.iter().enumerate() {
+                if !compact || selected == i {
+                    painter.text(
+                        pos2(right(i), y),
+                        Align2::RIGHT_CENTER,
+                        value.to_string(),
+                        FontId::monospace(11.0),
+                        palette.ink,
+                    );
+                }
+            }
+        }
+        ui.small("P50 is the median. Endpoint counts show pixels at 0 and 65535.");
+        ui.small("Distinct shows how many 16-bit codes occur. Effective bit depth also depends on noise.");
+    }
+}
+
 struct Workspace {
-    frame: RawFrame,
+    frame: Arc<RawFrame>,
+    repair: retouch::Panel,
     shading: Option<ShadingCalibration>,
     folder: Option<PathBuf>,
     folder_settings: folder::FolderSettings,
@@ -150,9 +367,10 @@ struct Workspace {
     source: FrameSource,
     operation: Option<Receiver<io::Result<Operation>>>,
     series: Option<Arc<series::Control>>,
-    series_setup: Option<u8>,
+    series_setup: Option<series::Setup>,
     texture: TextureHandle,
-    histogram: [[usize; 64]; 3],
+    histogram: Histogram,
+    proof: FilmProof,
     candidates: Vec<ScannerCandidate>,
     scanner: Option<ScannerSelection>,
     connecting: Option<String>,
@@ -160,6 +378,9 @@ struct Workspace {
     picking_device: bool,
     mode: Mode,
     preferences: settings::Preferences,
+    // The displayed frame can belong to a different scanner or an earlier load.
+    frame_carrier: Option<Carrier>,
+    saved_recipe: Option<silvercraft::recipes::Recipe>,
     invert_preview: bool,
     actual_size: bool,
     density: density::Tool,
@@ -188,21 +409,14 @@ impl SilverCraft {
         folder: Option<PathBuf>,
         install_on_exit: Arc<Mutex<Option<app_update::StagedUpdate>>>,
     ) -> Self {
-        ctx.set_theme(egui::Theme::Light);
-        ctx.global_style_mut(|style| {
-            style.visuals.panel_fill = ribbon::CANVAS;
-            style.visuals.window_fill = Color32::WHITE;
-            style.visuals.selection.bg_fill = ribbon::TINT;
-            style.visuals.selection.stroke = Stroke::new(1.0, ribbon::ORANGE);
-            style.visuals.override_text_color = Some(ribbon::INK);
-            style.spacing.button_padding = vec2(9.0, 4.0);
-        });
         let settings = settings::Settings::load(ctx);
         let mut tab = Workspace::new(ctx, settings.preferences());
         if let Some(folder) = folder {
             tab.set_project(ctx, folder);
         } else if !paths.is_empty() {
             tab.open_loose_files(ctx, paths);
+        } else {
+            tab.refresh_scanners(ctx);
         }
         let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
             .unwrap_or_default();
@@ -236,6 +450,7 @@ impl SilverCraft {
         self.tabs
             .push(Workspace::new(ctx, self.settings.preferences()));
         self.active = self.tabs.len() - 1;
+        self.tabs[self.active].refresh_scanners(ctx);
     }
 
     fn close_tab(&mut self, ctx: &egui::Context) {
@@ -255,7 +470,7 @@ impl SilverCraft {
 impl Workspace {
     fn new(ctx: &egui::Context, preferences: settings::Preferences) -> Self {
         let frame = RawFrame::new(1, 1, vec![0; 3]).expect("one RGB pixel");
-        let (texture, histogram) = Self::texture(ctx, &frame, false, None);
+        let (texture, histogram, proof) = Self::texture(ctx, &frame, false, None);
         Self {
             folder: None,
             folder_settings: folder::FolderSettings::default(),
@@ -265,10 +480,12 @@ impl Workspace {
             operation: None,
             series: None,
             series_setup: None,
-            frame,
+            frame: Arc::new(frame),
+            repair: retouch::Panel::default(),
             shading: None,
             texture,
             histogram,
+            proof,
             candidates: Vec::new(),
             scanner: None,
             connecting: None,
@@ -276,6 +493,8 @@ impl Workspace {
             picking_device: true,
             mode: Mode::PositionFocus,
             preferences,
+            frame_carrier: None,
+            saved_recipe: None,
             invert_preview: preferences.positive_preview,
             actual_size: preferences.actual_pixels,
             density: density::Tool::default(),
@@ -292,64 +511,42 @@ impl Workspace {
         frame: &RawFrame,
         invert: bool,
         shading: Option<&ShadingCalibration>,
-    ) -> (TextureHandle, [[usize; 64]; 3]) {
-        // A per-channel film-base estimate makes a color negative legible. The
-        // display transform is never written to the archival samples.
+    ) -> (TextureHandle, Histogram, FilmProof) {
+        Self::prepare_preview(frame, invert, shading, Self::preview_step(ctx, frame)).upload(ctx)
+    }
+
+    fn prepare_preview(
+        frame: &RawFrame,
+        invert: bool,
+        shading: Option<&ShadingCalibration>,
+        step: usize,
+    ) -> capture_preview::Preview {
+        let histogram = Histogram::measure(frame, shading);
+        Self::render_preview(frame, invert, shading, step, histogram)
+    }
+
+    fn render_preview(
+        frame: &RawFrame,
+        invert: bool,
+        shading: Option<&ShadingCalibration>,
+        step: usize,
+        histogram: Histogram,
+    ) -> capture_preview::Preview {
         let (w, h) = (frame.width() as usize, frame.height() as usize);
         let shading = shading.filter(|calibration| invert && calibration.columns().len() == w);
-        let proof_pixel =
-            |x, pixel| shading.map_or(pixel, |calibration| calibration.correct_pixel(x, pixel));
-        let mut bins = [[0_usize; 1024]; 3];
-        for row in frame.samples().chunks_exact(w * 3) {
-            for (x, &pixel) in row.as_chunks::<3>().0.iter().enumerate() {
-                for (hist, value) in bins.iter_mut().zip(proof_pixel(x, pixel)) {
-                    hist[usize::from(value >> 6)] += 1;
-                }
-            }
-        }
-        let mut limits = [(0.0, 65535.0); 3];
-        if invert {
-            let n = frame.samples().len() / 3;
-            for (bound, hist) in limits.iter_mut().zip(&bins) {
-                let quantile = |target: usize| {
-                    let mut sum = 0;
-                    let index = hist
-                        .iter()
-                        .position(|v| {
-                            sum += v;
-                            sum > target
-                        })
-                        .unwrap_or(1023);
-                    (index * 64 + 32) as f32
-                };
-                let low = quantile(n / 200);
-                *bound = (low, quantile(n - 1 - n / 200).max(low + 1.0));
-            }
-        }
-        let histogram =
-            bins.map(|bins| std::array::from_fn(|i| bins[i * 16..(i + 1) * 16].iter().sum()));
-        let max_side = ctx.input(|i| i.max_texture_side).clamp(1, 4096);
-        let step = (frame.width().max(frame.height()) as usize).div_ceil(max_side);
-        let mut rgb = Vec::with_capacity(w.div_ceil(step) * h.div_ceil(step) * 3);
+        let proof = FilmProof::new(invert, histogram.proof_limits);
+        let mut pixels = Vec::with_capacity(w.div_ceil(step) * h.div_ceil(step));
         for row in frame.samples().chunks_exact(w * 3).step_by(step) {
             for (x, &pixel) in row.as_chunks::<3>().0.iter().enumerate().step_by(step) {
-                for (value, &(low, high)) in proof_pixel(x, pixel).into_iter().zip(&limits) {
-                    let byte = if invert {
-                        let density = ((high + 1.0) / (f32::from(value) + 1.0)).ln();
-                        let range = ((high + 1.0) / (low + 1.0)).ln();
-                        (255.0 * (density / range).clamp(0.0, 1.0).sqrt()) as u8
-                    } else {
-                        (value >> 8) as u8
-                    };
-                    rgb.push(byte);
-                }
+                pixels.push(proof.color(x, pixel, shading));
             }
         }
-        let image = egui::ColorImage::from_rgb([w.div_ceil(step), h.div_ceil(step)], &rgb);
-        (
-            ctx.load_texture("film-preview", image, egui::TextureOptions::LINEAR),
+        let image = egui::ColorImage::new([w.div_ceil(step), h.div_ceil(step)], pixels);
+        capture_preview::Preview {
+            image,
             histogram,
-        )
+            proof,
+        }
     }
 
     fn set_project(&mut self, ctx: &egui::Context, folder: PathBuf) {
@@ -367,6 +564,7 @@ impl Workspace {
                 {
                     self.folder_settings.resolution_ppi = None;
                     self.folder_settings.scan_area = None;
+                    self.folder_settings.slide_exposure_percent = None;
                 }
                 self.folder = Some(folder);
                 self.files = files;
@@ -378,6 +576,9 @@ impl Workspace {
                     self.open_file(ctx, path);
                 } else if matches!(self.source, FrameSource::File(_)) {
                     self.source = FrameSource::Empty;
+                    self.saved_recipe = None;
+                    self.frame_carrier = None;
+                    self.repair = retouch::Panel::default();
                     self.analog_date = None;
                     self.density.clear_sample();
                 }
@@ -428,18 +629,13 @@ impl Workspace {
         }
     }
 
-    fn open_file(&mut self, ctx: &egui::Context, path: PathBuf) {
-        match open_rgb16_tiff_with_shading(&path) {
-            Ok((frame, shading)) => {
-                self.frame = frame;
-                self.shading = shading;
-                self.density.clear_sample();
-                self.status = format!("Opened {}", display_name(&path));
-                self.analog_date = silvercraft::metadata::analog_date(&path);
-                self.source = FrameSource::File(path);
-                self.sync_preview(ctx);
-            }
-            Err(error) => self.status = format!("Could not open {}: {error}", path.display()),
+    fn invalidate_preview(&mut self) {
+        if matches!(self.source, FrameSource::Preview) {
+            self.source = FrameSource::Empty;
+            self.saved_recipe = None;
+            self.frame_carrier = None;
+            self.density.clear_sample();
+            self.repair = retouch::Panel::default();
         }
     }
 
@@ -453,7 +649,25 @@ impl Workspace {
     fn active_frame_name(&self) -> &str {
         match &self.source {
             FrameSource::File(path) => display_name(path),
-            FrameSource::Preview => "Preview scan",
+            _ => self.source_label(),
+        }
+    }
+
+    fn source_label(&self) -> &'static str {
+        match self.source {
+            FrameSource::File(_) if self.histogram.synthetic => "Synthetic TIFF",
+            FrameSource::File(_) => match self.frame_carrier {
+                Some(Carrier::EpsonReflective) => "Epson paper · TIFF",
+                Some(Carrier::EpsonHolder) => "Epson dry holder · TIFF",
+                Some(Carrier::MountedSlide) => "Mounted slide · TIFF",
+                _ => "TIFF file",
+            },
+            FrameSource::Preview => match self.frame_carrier {
+                Some(Carrier::EpsonReflective) => "Epson paper preview",
+                Some(Carrier::EpsonHolder) => "Epson holder preview",
+                Some(Carrier::MountedSlide) => "Mounted slide preview",
+                _ => "Reduced preview",
+            },
             FrameSource::Replay => "Synthetic replay",
             FrameSource::Empty => "No frame",
         }
@@ -503,9 +717,23 @@ impl Workspace {
         };
         self.operation = None;
         match result {
-            Ok(Operation::Saved { path, focus }) => {
+            Ok(Operation::RepairReady(result)) => {
+                self.apply_repair(ctx, *result);
+            }
+            Ok(Operation::Paired(path)) => {
                 self.refresh_project();
+                if self.folder.is_none() && !self.loose_files.contains(&path) {
+                    self.loose_files.push(path.clone());
+                }
                 self.open_file(ctx, path);
+                self.mode = Mode::Repair;
+            }
+            Ok(Operation::RepairedCopy(path)) => {
+                self.refresh_project();
+                self.status = format!("Verified repaired RGB16 copy · {}", display_name(&path));
+            }
+            Ok(Operation::Saved { path, focus }) => {
+                self.status = format!("Saved {}", display_name(&path));
                 self.reported_focus = focus.as_ref().and_then(|report| report.after_scan);
                 if let Some(focus) = focus {
                     if focus.matched_before_and_after {
@@ -526,18 +754,15 @@ impl Workspace {
                         self.status.push_str(&format!(" · {warning}"));
                     }
                 }
+                self.load_capture(ctx, path);
             }
+            Ok(Operation::CaptureReady(ready)) => self.install_capture(ctx, *ready),
             Ok(Operation::SeriesFinished(outcome)) => {
                 let Some(control) = self.series.take() else {
                     return;
                 };
-                self.refresh_project();
-                if let Some((path, number)) = outcome.last_saved {
-                    self.folder_settings.next_number = number.saturating_add(1);
-                    self.open_file(ctx, path);
-                }
                 self.reported_focus = None;
-                let saved = format!("{} of {} frames saved", control.completed(), control.total);
+                let saved = series::progress(&control);
                 self.status = match outcome.stop {
                     None => format!("Series complete · {saved}"),
                     Some(series::Stop::Cancelled) => format!("Series stopped · {saved}"),
@@ -545,6 +770,10 @@ impl Workspace {
                         format!("Series stopped · {saved}. {error}")
                     }
                 };
+                if let Some((path, number)) = outcome.last_saved {
+                    self.folder_settings.next_number = number.saturating_add(1);
+                    self.load_capture(ctx, path);
+                }
             }
             Ok(Operation::DngExported {
                 path,
@@ -586,14 +815,19 @@ impl Workspace {
                     report.current, report.relative_index
                 );
             }
-            Ok(Operation::Preview(frame)) => {
-                self.frame = frame;
+            Ok(Operation::Preview { frame, carrier }) => {
+                self.frame = Arc::new(frame);
+                self.repair = retouch::Panel::default();
                 self.source = FrameSource::Preview;
+                self.saved_recipe = None;
+                self.frame_carrier = Some(carrier);
+                self.invert_preview = self.preferences.invert_frame(self.frame_carrier);
                 self.shading = None;
                 self.density.clear_sample();
                 self.analog_date = None;
                 self.status = format!(
-                    "Reduced preview · {} × {} px",
+                    "{} · {} × {} px",
+                    self.source_label(),
                     self.frame.width(),
                     self.frame.height()
                 );
@@ -619,13 +853,28 @@ impl Workspace {
                 self.status.clear();
             }
             Ok(Operation::Connected(scanner)) => {
+                let scanner = *scanner;
+                self.invalidate_preview();
+                let refreshed = self.connecting.is_none();
+                if self.scanner.as_ref().is_some_and(|old| {
+                    old.family != scanner.family
+                        || old.is_mounted_slide() != scanner.is_mounted_slide()
+                        || (old.carrier == Carrier::EpsonReflective)
+                            != (scanner.carrier == Carrier::EpsonReflective)
+                }) {
+                    self.folder_settings.scan_area = None;
+                    self.folder_settings.resolution_ppi = None;
+                }
                 self.connecting = None;
                 self.picking_device = false;
-                self.mode = Mode::PositionFocus;
+                if !refreshed {
+                    self.mode = Mode::PositionFocus;
+                }
                 self.reported_focus = None;
+                self.series_setup = None;
                 self.status = format!(
-                    "Connected · {} · firmware {}",
-                    scanner.model, scanner.firmware
+                    "Connected · {} · Firmware {} · Driver v{}",
+                    scanner.model, scanner.firmware, scanner.driver_version
                 );
                 self.scanner = Some(scanner);
             }
@@ -646,6 +895,9 @@ impl Workspace {
     }
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
+        if self.operation.is_some() {
+            return;
+        }
         if let Some(paths) = rfd::FileDialog::new()
             .add_filter("16-bit RGB TIFF", &["tif", "tiff"])
             .pick_files()
@@ -655,21 +907,88 @@ impl Workspace {
     }
 
     fn load_replay(&mut self, ctx: &egui::Context) {
+        if self.operation.is_some() {
+            return;
+        }
         self.source = FrameSource::Replay;
+        self.saved_recipe = None;
+        self.frame_carrier = None;
         self.analog_date = None;
         self.picking_device = false;
         self.mode = Mode::Inspect;
         self.density.clear_sample();
-        self.frame = replay_frame();
+        self.frame = Arc::new(replay_frame());
+        self.repair = retouch::Panel::default();
         self.shading = None;
         self.invert_preview = false;
         self.sync_preview(ctx);
         self.status = "Synthetic replay loaded".into();
     }
 
+    fn proof_label(&self) -> &'static str {
+        if positive_original(self.frame_carrier) {
+            "Inverted proof"
+        } else {
+            "Positive proof"
+        }
+    }
+
+    fn native_label(&self) -> &'static str {
+        if self.frame_carrier == Some(Carrier::EpsonReflective) {
+            "Reflective"
+        } else {
+            "Transmission"
+        }
+    }
+
+    fn display_label(&self) -> &'static str {
+        if self.invert_preview {
+            self.proof_label()
+        } else {
+            self.native_label()
+        }
+    }
+
+    fn apply_preferences(&mut self, ctx: &egui::Context, prefs: settings::Preferences) {
+        // A theme or scale change must not reset a tab's proof or magnification.
+        if self.preferences.actual_pixels != prefs.actual_pixels {
+            self.actual_size = prefs.actual_pixels;
+        }
+        if !positive_original(self.frame_carrier)
+            && self.preferences.positive_preview != prefs.positive_preview
+        {
+            self.invert_preview = prefs.positive_preview;
+            self.sync_preview(ctx);
+        }
+        self.preferences = prefs;
+    }
+
     fn sync_preview(&mut self, ctx: &egui::Context) {
-        (self.texture, self.histogram) =
-            Self::texture(ctx, &self.frame, self.invert_preview, self.shading.as_ref());
+        // File loads install their own measured source. A proof toggle on a
+        // large scan only needs to regenerate the bounded display texture.
+        let histogram = if matches!(self.source, FrameSource::File(_)) {
+            self.histogram.clone()
+        } else {
+            Histogram::measure(&self.frame, self.shading.as_ref())
+        };
+        (self.texture, self.histogram, self.proof) = Self::render_preview(
+            &self.frame,
+            self.invert_preview,
+            self.shading.as_ref(),
+            Self::preview_step(ctx, &self.frame),
+            histogram,
+        )
+        .upload(ctx);
+        self.repair.invalidate_tiles();
+    }
+
+    fn choose_scanner(&mut self, ctx: &egui::Context) {
+        if self.operation.is_none() {
+            self.picking_device = true;
+            self.candidates.clear();
+            self.inventory_loaded = false;
+            self.refresh_scanners(ctx);
+        }
     }
 
     fn refresh_scanners(&mut self, ctx: &egui::Context) {
@@ -689,12 +1008,30 @@ impl Workspace {
                 .folder_settings
                 .resolution_ppi
                 .filter(|value| resolutions.contains(value))
-                .unwrap_or(resolutions[0]),
+                .unwrap_or_else(|| {
+                    if self.scanner.as_ref().is_some_and(|s| s.is_mounted_slide())
+                        && self.folder_settings.slide_exposure_percent == Some(125)
+                    {
+                        1250
+                    } else {
+                        self.scanner
+                            .as_ref()
+                            .map_or(1250, ScannerSelection::standard_ppi)
+                    }
+                }),
             area: self.folder_settings.scan_area,
+            slide_exposure_percent: self
+                .scanner
+                .as_ref()
+                .filter(|s| s.is_mounted_slide())
+                .and(self.folder_settings.slide_exposure_percent),
         }
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
+        if !self.can_capture() {
+            return;
+        }
         let (Some(scanner), Some(folder)) = (self.scanner.clone(), &self.folder) else {
             return;
         };
@@ -710,9 +1047,16 @@ impl Workspace {
             }
         };
         self.folder_settings.next_number = number.saturating_add(1);
-        let focus = self.folder_settings.manual_focus;
+        let focus = self.capture_focus();
         let options = self.scan_options();
-        let message = format!("Scanning at {} ppi…", options.resolution_ppi);
+        let mut message = format!("Scanning at {} ppi…", options.resolution_ppi);
+        if self.strip_scanner().is_some() {
+            message.push_str(" After a restart the film gate may take over a minute to settle.");
+        } else if scanner.is_mounted_slide() {
+            message = format!("Scanning mounted slide at {} ppi…", options.resolution_ppi);
+        } else if scanner.carrier == Carrier::EpsonReflective {
+            message = format!("Scanning paper at {} ppi…", options.resolution_ppi);
+        }
         self.start_operation(ctx, &message, move || {
             let report = scanner.scan_with_options(&reservation.0, focus, options)?;
             Ok(Operation::Saved {
@@ -722,130 +1066,69 @@ impl Workspace {
         });
     }
 
-    fn can_start_series(&self) -> bool {
+    fn can_capture(&self) -> bool {
         self.operation.is_none()
+            && self
+                .scanner
+                .as_ref()
+                .is_some_and(|s| s.capabilities.capture && !s.is_empty_gate())
+    }
+
+    fn can_start_series(&self) -> bool {
+        self.can_capture()
             && self.folder.is_some()
-            && self.scanner.as_ref().is_some_and(|scanner| {
-                scanner.capabilities.capture && scanner.capabilities.frame_transport
-            })
+            && self
+                .strip_scanner()
+                .is_some_and(ScannerSelection::supports_series)
     }
 
-    fn has_film_controls(&self) -> bool {
-        self.scanner.as_ref().is_some_and(|scanner| {
-            let caps = scanner.capabilities;
-            caps.frame_transport || caps.fine_transport || caps.manual_focus
-        })
+    fn strip_scanner(&self) -> Option<&ScannerSelection> {
+        self.scanner
+            .as_ref()
+            .filter(|scanner| scanner.carrier == Carrier::FilmStrip)
     }
 
-    fn start_series(&mut self, ctx: &egui::Context, count: u8) {
-        if !self.can_start_series() {
-            return;
-        }
-        let (Some(scanner), Some(folder)) = (self.scanner.clone(), &self.folder) else {
-            return;
-        };
-        let plan = match series::Plan::reserve(
-            folder,
-            &self.folder_settings.filename_prefix,
-            self.folder_settings.next_number,
-            count,
-        ) {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.status = format!("Could not start series. {error}");
-                return;
-            }
-        };
-        let control = Arc::new(series::Control::new(count));
-        self.series = Some(Arc::clone(&control));
-        let focus = self.folder_settings.manual_focus;
-        let options = self.scan_options();
-        let progress = ctx.clone();
-        self.start_operation(ctx, "Capturing the film series…", move || {
-            let outcome = plan.run(
-                &control,
-                |path| {
-                    let report = scanner.scan_with_options(path, focus, options)?;
-                    let caution = report.focus.and_then(|focus| {
-                        focus.warning.or_else(|| {
-                            (!focus.matched_before_and_after)
-                                .then(|| "Inspect focus before continuing.".into())
-                        })
-                    });
-                    Ok(caution)
-                },
-                || scanner.film_status().map(|_| ()),
-                || {
-                    let step = scanner.move_film(FilmDirection::Next)?;
-                    if !step.expected_index_reported {
-                        return Err(io::Error::other(
-                            "The scanner did not report the expected next index.",
-                        ));
-                    }
-                    Ok(())
-                },
-                || progress.request_repaint(),
-            );
-            Ok(Operation::SeriesFinished(outcome))
-        });
-    }
-
-    fn show_series_setup(&mut self, ctx: &egui::Context) {
-        let Some(mut count) = self.series_setup else {
-            return;
-        };
-        let mut start = false;
-        let mut cancel = false;
-        let response = egui::Modal::new(egui::Id::new("capture-series")).show(ctx, |ui| {
-            ui.set_width(300.0);
-            ui.heading("Scan film series");
-            ui.label("Align the first full frame and confirm that the strip has enough frames. Keep the scanner in view while it advances between captures.");
-            ui.horizontal(|ui| {
-                ui.label("Frames");
-                ui.add(egui::DragValue::new(&mut count).range(series::MIN_FRAMES..=series::MAX_FRAMES));
-            });
-            ui.horizontal(|ui| {
-                cancel = ui.button("Cancel").clicked();
-                start = ui.add_enabled(self.can_start_series(), egui::Button::new("Start series")).clicked();
-            });
-        });
-        self.series_setup = if start || cancel || response.should_close() {
-            None
-        } else {
-            Some(count)
-        };
-        if start {
-            self.start_series(ctx, count);
-        }
+    fn capture_focus(&self) -> Option<u8> {
+        // A saved strip focus remains available when the operator reloads a strip.
+        self.strip_scanner()
+            .filter(|s| s.capabilities.manual_focus)
+            .and(self.folder_settings.manual_focus)
     }
 
     fn start_preview(&mut self, ctx: &egui::Context) {
+        if !self.can_capture() {
+            return;
+        }
         let Some(scanner) = self.scanner.clone() else {
             return;
         };
-        let focus = self.folder_settings.manual_focus;
-        self.start_operation(ctx, "Acquiring a reduced preview…", move || {
-            scanner.preview(focus).map(Operation::Preview)
+        let focus = self.capture_focus();
+        let carrier = scanner.carrier;
+        let options = self.scan_options();
+        let message = match carrier {
+            Carrier::FilmStrip => {
+                "Acquiring a preview… After a restart the film gate may take over a minute to settle."
+            }
+            Carrier::MountedSlide => "Acquiring a mounted slide preview…",
+            Carrier::EpsonReflective => "Acquiring a reflective paper preview…",
+            Carrier::EpsonHolder => "Acquiring an Epson holder preview…",
+            _ => "Acquiring a reduced preview…",
+        };
+        self.start_operation(ctx, message, move || {
+            scanner
+                .preview_for_scan(focus, options)
+                .map(|frame| Operation::Preview { frame, carrier })
         });
     }
 
     fn position_and_focus(&mut self, ui: &mut Ui) {
+        let Some(scanner) = self.strip_scanner() else {
+            return;
+        };
         let idle = self.operation.is_none();
-        let whole = idle
-            && self
-                .scanner
-                .as_ref()
-                .is_some_and(|s| s.capabilities.frame_transport);
-        let fine = idle
-            && self
-                .scanner
-                .as_ref()
-                .is_some_and(|s| s.capabilities.fine_transport);
-        let focus = idle
-            && self
-                .scanner
-                .as_ref()
-                .is_some_and(|s| s.capabilities.manual_focus);
+        let whole = idle && scanner.capabilities.frame_transport;
+        let fine = idle && scanner.capabilities.fine_transport;
+        let focus = idle && scanner.capabilities.manual_focus;
         ribbon::group(ui, "Whole frame", 159.0, |ui| {
             for (label, icon, direction) in [
                 ("Previous", Icon::Previous, FilmDirection::Previous),
@@ -854,6 +1137,7 @@ impl Workspace {
                 if ribbon::action(ui, icon, label, whole, false).clicked()
                     && let Some(scanner) = self.scanner.clone()
                 {
+                    self.invalidate_preview();
                     self.start_operation(ui.ctx(), "Moving the film…", move || {
                         scanner.move_film(direction).map(Operation::Moved)
                     });
@@ -865,7 +1149,11 @@ impl Workspace {
             ui.add_enabled_ui(fine, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(67.0);
-                    ui.label(RichText::new("Steps").size(10.5).color(ribbon::MUTED));
+                    ui.label(
+                        RichText::new("Steps")
+                            .size(10.5)
+                            .color(theme::palette(ui).muted),
+                    );
                     ui.add_sized(
                         vec2(62.0, 25.0),
                         egui::DragValue::new(&mut self.folder_settings.fine_position_steps)
@@ -887,6 +1175,7 @@ impl Workspace {
                     && let Some(scanner) = self.scanner.clone()
                 {
                     let steps = self.folder_settings.fine_position_steps;
+                    self.invalidate_preview();
                     self.start_operation(ui.ctx(), "Fine-positioning the film…", move || {
                         scanner.nudge(direction, steps).map(Operation::Nudged)
                     });
@@ -908,7 +1197,11 @@ impl Workspace {
             ui.add_enabled_ui(focus, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(60.0);
-                    ui.label(RichText::new("Manual").size(10.5).color(ribbon::MUTED));
+                    ui.label(
+                        RichText::new("Manual")
+                            .size(10.5)
+                            .color(theme::palette(ui).muted),
+                    );
                     ui.add_sized(
                         vec2(54.0, 25.0),
                         egui::DragValue::new(&mut self.focus_input).range(1..=30),
@@ -922,6 +1215,7 @@ impl Workspace {
                 && let Some(scanner) = self.scanner.clone()
             {
                 let requested = Some(self.focus_input);
+                self.invalidate_preview();
                 self.start_operation(ui.ctx(), "Setting manual focus…", move || {
                     scanner
                         .focus(requested)
@@ -959,7 +1253,7 @@ impl Workspace {
             .save_file();
         if let Some(path) = path {
             let result = match self.selected_path() {
-                Some(source) => copy_tiff(source, &path),
+                Some(source) => silvercraft::copy_archive(source, &path),
                 None => export_replay(&path).map(|_| ()),
             };
             self.status = match result {
@@ -1042,11 +1336,12 @@ impl SilverCraft {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
                 ui.horizontal(|ui| {
-                    let compact = ui.available_width() < 510.0;
+                    let width = ui.available_width();
+                    let compact = width < 604.0;
                     ui.spacing_mut().item_spacing.x = 5.0;
                     ui.visuals_mut().override_text_color = Some(ribbon::CHROME_TEXT);
                     ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 59, 69);
-                    if ui.available_width() >= 350.0 {
+                    if width >= 480.0 {
                         ui.label(
                             RichText::new("SilverCraft").strong().size(16.0).color(ribbon::CHROME_TEXT),
                         );
@@ -1071,10 +1366,14 @@ impl SilverCraft {
                         ui.button(RichText::new(label).color(ribbon::CHROME_TEXT))
                     }).inner;
                     egui::Popup::menu(&file).show(|ui| {
-                        ui.visuals_mut().override_text_color = Some(ribbon::INK);
+                        ui.visuals_mut().override_text_color = Some(theme::palette(ui).ink);
                         if ui.button("New scanner tab").clicked() {
                             ui.close();
                             self.new_tab(ui.ctx());
+                        }
+                        if ui.add_enabled(self.tabs[self.active].operation.is_none(), egui::Button::new("Choose scanner…")).clicked() {
+                            ui.close();
+                            self.tabs[self.active].choose_scanner(ui.ctx());
                         }
                         if ui.button("Open Folder…").clicked() {
                             ui.close();
@@ -1082,12 +1381,12 @@ impl SilverCraft {
                         }
                         if ui.button("Scanner drivers…").clicked() {
                             ui.close();
-                            self.packages.open_drivers(ui.ctx());
+                            self.settings.open_drivers(&mut self.packages, None);
                         }
                         let update_label = if self.packages.has_app_update() { "Update available…" } else { "Search for Updates…" };
                         if ui.button(update_label).clicked() {
                             ui.close();
-                            self.packages.open_updates(ui.ctx());
+                            self.settings.open_updates(ui.ctx(), &mut self.packages);
                         }
                         if ui.button("Open TIFFs…").clicked() {
                             ui.close();
@@ -1097,37 +1396,39 @@ impl SilverCraft {
                             ui.close();
                             self.tabs[self.active].export();
                         }
-                        if ui.button("Synthetic replay").clicked() {
+                        if ui.add_enabled(self.tabs[self.active].operation.is_none(), egui::Button::new("Synthetic replay")).clicked() {
                             ui.close();
                             self.tabs[self.active].load_replay(ui.ctx());
                         }
-                        if compact && self.tabs.len() > 1 {
+                        if compact {
                             ui.separator();
                             self.scanner_tabs(ui);
                         }
                     });
                     if !compact {
-                        let room = (ui.available_width() - 270.0).max(0.0);
+                        let room = (ui.available_width() - 310.0).max(0.0);
                         ui.allocate_ui_with_layout(
                             vec2(room, 28.0), egui::Layout::left_to_right(egui::Align::Center),
                             |ui| self.scanner_tabs(ui),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(12.0)
-                            .color(Color32::from_rgb(186, 191, 202)));
+                        if width >= 390.0 {
+                            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(12.0)
+                                .color(Color32::from_rgb(186, 191, 202)));
+                        }
                         if ribbon::icon_button(ui, Icon::Settings, "Settings", false).clicked() {
                             self.settings.open();
                         }
                         let update_available = self.packages.has_app_update();
                         if ui.add(
-                            egui::Button::new(RichText::new("Updates").size(11.5))
-                                .fill(Color32::from_rgb(65, 50, 42))
+                            egui::Button::new(RichText::new("Updates").size(11.5).color(ribbon::CHROME_TEXT))
+                                .fill(if update_available { Color32::from_rgb(135, 57, 14) } else { Color32::from_rgb(65, 50, 42) })
                                 .selected(update_available)
                                 .corner_radius(12)
                                 .min_size(vec2(0.0, 25.0)),
                         ).on_hover_text(if update_available { "Update available" } else { "Check for SilverCraft updates" }).clicked() {
-                            self.packages.open_updates(ui.ctx());
+                            self.settings.open_updates(ui.ctx(), &mut self.packages);
                         }
                         for (label, url, tooltip) in [
                             ("New issue", "https://github.com/Maierhofer-Technology/SilverCraft/issues/new/choose", "Open the SilverCraft issue form in your browser"),
@@ -1181,11 +1482,21 @@ impl SilverCraft {
                         };
                         let current = index == self.active;
                         if ui
-                            .add(egui::Button::selectable(current, &label).fill(if current {
-                                Color32::from_rgb(51, 56, 67)
-                            } else {
-                                Color32::TRANSPARENT
-                            }))
+                            .add(
+                                egui::Button::selectable(
+                                    current,
+                                    RichText::new(&label).color(if current {
+                                        ribbon::CHROME_TEXT
+                                    } else {
+                                        ui.visuals().text_color()
+                                    }),
+                                )
+                                .fill(if current {
+                                    fill
+                                } else {
+                                    Color32::TRANSPARENT
+                                }),
+                            )
                             .on_hover_text(label)
                             .clicked()
                         {
@@ -1206,8 +1517,8 @@ impl Workspace {
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.0, ribbon::LINE))
+                    .fill(theme::palette(ui).surface)
+                    .stroke(Stroke::new(1.0, theme::palette(ui).line))
                     .inner_margin(8),
             )
             .show(ui, |ui| {
@@ -1215,7 +1526,7 @@ impl Workspace {
                     ui.small(if self.operation.is_some() {
                         "Working"
                     } else {
-                        "Ready"
+                        "Idle"
                     });
                     ui.separator();
                     ui.small(
@@ -1223,6 +1534,13 @@ impl Workspace {
                             .as_ref()
                             .map_or("Offline", |scanner| scanner.model.as_str()),
                     );
+                    if let Some(scanner) = &self.scanner {
+                        if scanner.carrier == Carrier::EpsonReflective {
+                            ui.small("· Reflective paper");
+                        } else if let Some((title, _)) = gate_message(scanner.carrier) {
+                            ui.small(format!("· {title}"));
+                        }
+                    }
                     ui.separator();
                     if !matches!(self.source, FrameSource::Empty) {
                         ui.small(format!(
@@ -1235,11 +1553,7 @@ impl Workspace {
                         ui.spinner();
                     }
                     if let Some(series) = &self.series {
-                        ui.small(format!(
-                            "{} of {} frames saved",
-                            series.completed(),
-                            series.total
-                        ));
+                        ui.small(series::progress(series));
                         if ui
                             .add_enabled(!series.stop_requested(), egui::Button::new("Stop series"))
                             .clicked()
@@ -1255,18 +1569,26 @@ impl Workspace {
                     });
                 });
                 if let Some(error) = link_error {
-                    ui.label(RichText::new(error).small().color(ribbon::MUTED));
+                    ui.label(RichText::new(error).small().color(theme::palette(ui).muted));
                 }
                 if !self.status.is_empty() {
-                    ui.label(RichText::new(&self.status).small().color(ribbon::MUTED));
+                    ui.label(
+                        RichText::new(&self.status)
+                            .small()
+                            .color(theme::palette(ui).muted),
+                    );
                 }
             });
     }
 
     fn floating_ribbon(&mut self, ctx: &egui::Context, scene: Rect) -> f32 {
-        let width = (scene.width() - 124.0).max(70.0);
+        let width = (scene.width() - 132.0).max(70.0);
         let compact = width < 440.0 || scene.height() < 380.0;
-        let height = if self.mode == Mode::PositionFocus && width < 750.0 && !compact {
+        let height = if self.mode == Mode::PositionFocus
+            && self.strip_scanner().is_some()
+            && width < 750.0
+            && !compact
+        {
             215.0
         } else {
             128.0
@@ -1280,10 +1602,16 @@ impl Workspace {
                 if ui.is_sizing_pass() {
                     ctx.request_discard("Measure the floating ribbon before painting");
                 }
+                if scene.height() < 245.0 {
+                    picked = ribbon::compact_bar(ui, self.mode, scene.width(), |ui| {
+                        self.mode_actions(ui)
+                    });
+                    return;
+                }
                 ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                 ui.horizontal_top(|ui| {
                     picked = ribbon::switcher(ui, self.mode, height);
-                    ribbon::floating_frame().show(ui, |ui| {
+                    ribbon::floating_frame(ui).show(ui, |ui| {
                         ui.set_width(width);
                         ui.set_min_height(height - 18.0);
                         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
@@ -1311,12 +1639,7 @@ impl Workspace {
     fn mode_actions(&mut self, ui: &mut Ui) {
         match self.mode {
             Mode::Capture => {
-                let can_scan = self.operation.is_none()
-                    && self.folder.is_some()
-                    && self
-                        .scanner
-                        .as_ref()
-                        .is_some_and(|s| s.capabilities.capture);
+                let can_scan = self.can_capture() && self.folder.is_some();
                 ribbon::group(ui, "Capture", 159.0, |ui| {
                     if ribbon::action(
                         ui,
@@ -1334,27 +1657,25 @@ impl Workspace {
                     }
                 });
                 if self
-                    .scanner
-                    .as_ref()
-                    .is_some_and(|s| s.capabilities.frame_transport)
+                    .strip_scanner()
+                    .is_some_and(ScannerSelection::supports_series)
                 {
                     ui.separator();
                     ribbon::group(ui, "Film series", 82.0, |ui| {
                         if ribbon::action(ui, Icon::Scan, "Scan series…", self.can_start_series(), false)
-                            .on_hover_text("Capture consecutive full frames from the operator-aligned starting position")
+                            .on_hover_text("Find the first image optically, check each frame and advance between verified saves")
                             .clicked()
                         {
-                            self.series_setup = Some(3);
+                            self.series_setup = Some(series::Setup::for_folder(
+                                &self.folder_settings.filename_prefix,
+                                self.folder_settings.next_number,
+                            ));
                         }
                     });
                 }
             }
             Mode::PositionFocus => {
-                let can_preview = self.operation.is_none()
-                    && self
-                        .scanner
-                        .as_ref()
-                        .is_some_and(|s| s.capabilities.capture);
+                let can_preview = self.can_capture();
                 ribbon::group(ui, "Preview", 82.0, |ui| {
                     if ribbon::action(ui, Icon::Scan, "Preview scan", can_preview, false)
                         .on_hover_text("Acquire at the selected scanner's preview profile.")
@@ -1363,7 +1684,7 @@ impl Workspace {
                         self.start_preview(ui.ctx());
                     }
                 });
-                if self.has_film_controls() {
+                if self.strip_scanner().is_some() {
                     ui.separator();
                     self.position_and_focus(ui);
                 }
@@ -1400,21 +1721,39 @@ impl Workspace {
                     }
                 });
                 ui.separator();
-                ribbon::group(ui, "Negative", 159.0, |ui| {
-                    if ribbon::action(ui, Icon::Scan, "Transmission", true, !self.invert_preview)
-                        .clicked()
+                ribbon::group(ui, "Display", 159.0, |ui| {
+                    let has_frame = !matches!(self.source, FrameSource::Empty);
+                    if ribbon::action(
+                        ui,
+                        Icon::Scan,
+                        if has_frame {
+                            self.native_label()
+                        } else {
+                            "Original"
+                        },
+                        has_frame,
+                        !self.invert_preview,
+                    )
+                    .clicked()
                     {
                         self.invert_preview = false;
                         self.sync_preview(ui.ctx());
                     }
-                    if ribbon::action(ui, Icon::Proof, "Positive proof", true, self.invert_preview)
-                        .clicked()
+                    if ribbon::action(
+                        ui,
+                        Icon::Proof,
+                        self.proof_label(),
+                        has_frame,
+                        self.invert_preview,
+                    )
+                    .clicked()
                     {
                         self.invert_preview = true;
                         self.sync_preview(ui.ctx());
                     }
                 });
             }
+            Mode::Repair => self.repair_actions(ui),
             Mode::Export => ribbon::group(ui, "Output", 168.0, |ui| {
                 let can_export = matches!(self.source, FrameSource::File(_) | FrameSource::Replay);
                 if ribbon::action(ui, Icon::Save, "Save TIFF…", can_export, false).clicked() {
@@ -1442,13 +1781,17 @@ impl Workspace {
                 self.refresh_project();
             }
         });
-        if self.folder.is_none() {
+        if self.folder.is_none() && self.loose_files.is_empty() {
             ui.weak("Set a project folder in Capture to list its TIFFs.");
-        } else if self.files.is_empty() {
+        } else if self.folder.is_some() && self.files.is_empty() {
             ui.weak("No SilverCraft .tiff files in this folder.");
         }
         let mut picked = None;
-        for path in &self.files {
+        for path in if self.folder.is_some() {
+            &self.files
+        } else {
+            &self.loose_files
+        } {
             if ui
                 .selectable_label(self.selected_path() == Some(path), display_name(path))
                 .clicked()
@@ -1456,12 +1799,19 @@ impl Workspace {
                 picked = Some(path.clone());
             }
         }
-        if let Some(path) = picked {
+        if let Some(path) = picked
+            && self.operation.is_none()
+        {
             self.open_file(ui.ctx(), path);
         }
     }
 
     fn project_panel(&mut self, ui: &mut Ui) {
+        self.recipe_panel(ui);
+        if self.gate_notice(ui) {
+            self.choose_scanner_button(ui);
+            ui.separator();
+        }
         section(ui, "Scan folder");
         if let Some(folder) = &self.folder {
             ui.label(folder.display().to_string());
@@ -1507,29 +1857,9 @@ impl Workspace {
     }
 
     fn scan_geometry_panel(&mut self, ui: &mut Ui) {
-        let Some(scanner) = &self.scanner else {
-            return;
-        };
-        let resolutions = scanner.capture_resolutions();
-        let mut resolution = self.scan_options().resolution_ppi;
         ui.separator();
-        ui.strong("Scan area");
+        ui.strong("Output crop");
         ui.add_enabled_ui(self.operation.is_none(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Optical resolution");
-                egui::ComboBox::from_id_salt("capture-resolution")
-                    .selected_text(format!("{resolution} ppi"))
-                    .show_ui(ui, |ui| {
-                        for &ppi in resolutions {
-                            if ui
-                                .selectable_value(&mut resolution, ppi, format!("{ppi} ppi"))
-                                .clicked()
-                            {
-                                self.folder_settings.resolution_ppi = Some(ppi);
-                            }
-                        }
-                    });
-            });
             let mut custom = self.folder_settings.scan_area.is_some();
             if ui
                 .checkbox(&mut custom, "Custom scan area")
@@ -1640,8 +1970,39 @@ impl Workspace {
         });
     }
 
+    fn refresh_film_button(&mut self, ui: &mut Ui) {
+        if ui
+            .add_enabled(
+                self.operation.is_none(),
+                egui::Button::new("Refresh film status"),
+            )
+            .on_hover_text("Check the film gate after changing media. This does not move the film.")
+            .clicked()
+            && let Some(scanner) = self.scanner.clone()
+        {
+            self.start_operation(ui.ctx(), "Checking film status…", move || {
+                scanner
+                    .refresh_film_status()
+                    .map(Box::new)
+                    .map(Operation::Connected)
+            });
+        }
+    }
+
+    fn gate_notice(&mut self, ui: &mut Ui) -> bool {
+        let Some((title, message)) = self.scanner.as_ref().and_then(|s| gate_message(s.carrier))
+        else {
+            return false;
+        };
+        section(ui, title);
+        ui.label(message);
+        self.refresh_film_button(ui);
+        true
+    }
+
     fn position_panel(&mut self, ui: &mut Ui) {
-        if self.has_film_controls() {
+        self.recipe_panel(ui);
+        if self.strip_scanner().is_some() {
             section(ui, "Film gate");
             ui.label(format!(
                 "{:.3} mm nominal travel",
@@ -1653,21 +2014,35 @@ impl Workspace {
             if let Some(value) = self.reported_focus {
                 ui.small(format!("Device reported focus {value}"));
             }
-        } else {
+            self.refresh_film_button(ui);
+        } else if !self.gate_notice(ui) {
             section(ui, "Preview");
-            if self.scanner.is_some() {
-                ui.weak("Position the film in its holder, then run a preview scan.");
-            } else {
-                ui.weak("Choose a scanner in a new tab to make a preview scan.");
-            }
+            ui.weak(preview_hint(self.scanner.as_ref().map(|s| s.carrier)));
         }
+        self.choose_scanner_button(ui);
         self.save_folder_button(ui);
+    }
+
+    fn choose_scanner_button(&mut self, ui: &mut Ui) {
+        if ui
+            .add_enabled(
+                self.operation.is_none(),
+                egui::Button::new("Choose scanner…"),
+            )
+            .on_hover_text("Select the scanner again after changing media or restarting it")
+            .clicked()
+        {
+            self.choose_scanner(ui.ctx());
+        }
     }
 
     fn export_panel(&self, ui: &mut Ui) {
         section(ui, "Output");
         ui.strong(self.active_frame_name());
         ui.label("RGB16 TIFF archive or Linear DNG editing copy");
+        ui.small(
+            "These exports use the original samples. Save a repaired copy in Dust & scratches.",
+        );
         if self.frame.infrared_samples().is_some() {
             ui.small("The TIFF archive retains the infrared plane.");
         }
@@ -1679,6 +2054,10 @@ impl Workspace {
     }
 
     fn inspector(&mut self, ui: &mut Ui) {
+        if matches!(self.source, FrameSource::Empty) {
+            ui.weak("Open a TIFF or scan a frame to inspect its samples.");
+            return;
+        }
         if self.density.enabled {
             self.density.show(ui);
             ui.separator();
@@ -1690,48 +2069,61 @@ impl Workspace {
             ui.add_space(9.0);
         }
         for (name, value) in [
-            (
-                "Source",
-                match self.source {
-                    FrameSource::File(_) => "TIFF file",
-                    FrameSource::Preview => "Reduced preview",
-                    FrameSource::Replay => "Synthetic replay",
-                    FrameSource::Empty => "No frame",
-                }
-                .into(),
-            ),
+            ("Source", self.source_label().into()),
             (
                 "Dimensions",
                 format!("{} × {} px", self.frame.width(), self.frame.height()),
             ),
-            ("Sample format", "RGB · 16-bit unsigned".into()),
             (
-                "Preview",
-                if self.invert_preview {
-                    "Positive proof"
+                "Sample format",
+                if self.frame.infrared_samples().is_some() {
+                    "RGB + IR · 16-bit unsigned"
                 } else {
-                    "Transmission"
+                    "RGB · 16-bit unsigned"
                 }
                 .into(),
             ),
+            ("Preview", self.display_label().into()),
         ] {
-            ui.small(RichText::new(name).color(ribbon::MUTED));
+            ui.small(RichText::new(name).color(theme::palette(ui).muted));
             ui.label(value);
             ui.add_space(9.0);
         }
+        if matches!(self.source, FrameSource::File(_)) {
+            self.saved_capture_details(ui);
+        }
         ui.separator();
         section(ui, "Sample histogram");
+        let source = match self.source {
+            FrameSource::Preview => "Preview samples",
+            FrameSource::Replay => "Synthetic samples",
+            FrameSource::File(_) if self.histogram.synthetic => "Synthetic TIFF samples",
+            FrameSource::File(_) => "Original TIFF samples",
+            FrameSource::Empty => return,
+        };
+        ui.small(format!(
+            "{source} · {} pixels",
+            self.histogram.measurements.pixels
+        ));
         let (response, painter) =
             ui.allocate_painter(vec2(ui.available_width(), 64.0), egui::Sense::hover());
         let rect = response.rect;
-        painter.rect_filled(rect, 3, ribbon::CANVAS);
-        let peak = *self.histogram.iter().flatten().max().unwrap_or(&1) as f32;
-        let colors = [
-            Color32::from_rgb(192, 75, 60),
-            Color32::from_rgb(73, 134, 91),
-            Color32::from_rgb(61, 104, 181),
-        ];
-        for (bins, color) in self.histogram.iter().zip(colors) {
+        painter.rect_filled(rect, 3, theme::palette(ui).canvas);
+        let peak = *self.histogram.bins.iter().flatten().max().unwrap_or(&1) as f32;
+        let colors = if ui.visuals().dark_mode {
+            [
+                Color32::from_rgb(255, 131, 117),
+                Color32::from_rgb(120, 209, 147),
+                Color32::from_rgb(116, 167, 255),
+            ]
+        } else {
+            [
+                Color32::from_rgb(192, 75, 60),
+                Color32::from_rgb(73, 134, 91),
+                Color32::from_rgb(61, 104, 181),
+            ]
+        };
+        for (bins, color) in self.histogram.bins.iter().zip(colors) {
             let points: Vec<_> = bins
                 .iter()
                 .enumerate()
@@ -1750,6 +2142,11 @@ impl Workspace {
                 ui.small("65,535");
             });
         });
+        egui::CollapsingHeader::new("RGB16 values")
+            .id_salt("inspect-channel-values")
+            .show_unindented(ui, |ui| {
+                self.histogram.channel_table(ui, colors);
+            });
     }
 
     fn preview(&mut self, ui: &mut Ui) {
@@ -1757,6 +2154,10 @@ impl Workspace {
             ui.centered_and_justified(|ui| {
                 ui.weak("No frame selected");
             });
+            return;
+        }
+        if self.mode == Mode::Repair {
+            self.repair_canvas(ui);
             return;
         }
         let measuring = self.mode == Mode::Inspect && self.density.enabled;
@@ -1767,7 +2168,10 @@ impl Workspace {
         };
         let (response, painter) = ui.allocate_painter(ui.available_size(), sense);
         let area = response.rect;
-        let bounds = area.shrink2(vec2(24.0, 46.0));
+        let bounds = area.shrink2(vec2(
+            24.0_f32.min(area.width() * 0.1),
+            46.0_f32.min(area.height() * 0.2),
+        ));
         let pixels = vec2(self.frame.width() as f32, self.frame.height() as f32);
         let scale = if self.actual_size {
             1.0 / ui.ctx().pixels_per_point()
@@ -1776,14 +2180,23 @@ impl Workspace {
                 .min(bounds.height() / pixels.y)
                 .max(0.01)
         };
-        let image = Rect::from_center_size(area.center(), pixels * scale);
+        let actual_pixels = self.mode == Mode::Inspect && self.actual_size;
+        let mut image = Rect::from_center_size(area.center(), pixels * scale);
+        if actual_pixels {
+            use egui::emath::GuiRounding;
+            image = image.round_to_pixels(ui.ctx().pixels_per_point());
+        }
         painter.rect_filled(image.expand(5.0), 2, Color32::BLACK);
-        painter.image(
-            self.texture.id(),
-            image,
-            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        if actual_pixels {
+            self.paint_original_pixels(&painter, image, scale);
+        } else {
+            painter.image(
+                self.texture.id(),
+                image,
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
         let sample = response
             .hover_pos()
             .filter(|p| image.contains(*p))
@@ -1811,22 +2224,58 @@ impl Workspace {
                 Align2::LEFT_BOTTOM,
                 format!("({x}, {y})   R {}   G {}   B {}", rgb[0], rgb[1], rgb[2]),
                 FontId::monospace(11.0),
-                ribbon::INK,
+                theme::palette(ui).ink,
             );
         }
         let name = self.active_frame_name();
-        let mode = if self.invert_preview {
-            "Positive proof"
-        } else {
-            "Transmission"
-        };
+        let mode = self.display_label();
         painter.text(
             area.left_top() + vec2(12.0, 12.0),
             Align2::LEFT_TOP,
             format!("{name}  /  {mode}"),
             FontId::proportional(14.0),
-            ribbon::MUTED,
+            theme::palette(ui).muted,
         );
+    }
+}
+
+fn preview_hint(carrier: Option<Carrier>) -> &'static str {
+    match carrier {
+        Some(Carrier::EpsonReflective) => {
+            "Run a preview scan to check all four edges of the print before saving."
+        }
+        Some(_) => "Position the film in its holder, then run a preview scan.",
+        None => "Choose a scanner to make a preview scan.",
+    }
+}
+
+fn gate_message(carrier: Carrier) -> Option<(&'static str, &'static str)> {
+    match carrier {
+        Carrier::MountedSlide => Some((
+            "Mounted slide",
+            "Single frame without film transport. Slides open in transmission view.",
+        )),
+        Carrier::Empty => Some((
+            "Empty film gate",
+            "Load film before previewing or scanning.",
+        )),
+        Carrier::Unknown => Some((
+            "Unrecognized film gate",
+            "Check the film position before scanning.",
+        )),
+        Carrier::RestartRequired => Some((
+            "Scanner restart required",
+            "Film status 0x4d. Once idle, restart the scanner, check the strip and reconnect.",
+        )),
+        Carrier::StripStarting => Some((
+            "Film gate starting",
+            "The strip may need over a minute to settle. Refresh the status when ready for film transport.",
+        )),
+        Carrier::ExitGate => Some((
+            "Film at exit",
+            "Check the film position. Film transport is disabled.",
+        )),
+        Carrier::FilmStrip | Carrier::EpsonHolder | Carrier::EpsonReflective => None,
     }
 }
 
@@ -1871,7 +2320,7 @@ fn open_external(url: &str) -> io::Result<()> {
 fn sidebar(ui: &mut Ui, id: &str, bounds: Rect, content: impl FnOnce(&mut Ui)) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(bounds));
-        ribbon::floating_frame().show(ui, |ui| {
+        ribbon::floating_frame(ui).show(ui, |ui| {
             ui.set_width((bounds.width() - 18.0).max(0.0));
             egui::ScrollArea::vertical()
                 .id_salt(id)
@@ -1904,9 +2353,20 @@ impl SilverCraft {
             tab.open_dialog(ctx);
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)) {
-            tab.export();
+            if tab.mode == Mode::Repair {
+                tab.save_repaired_copy(ctx);
+            } else {
+                tab.export();
+            }
         }
-        if tab.mode == Mode::Inspect && !ctx.text_edit_focused() && !egui::Popup::is_any_open(ctx) {
+        if matches!(tab.mode, Mode::Inspect | Mode::Repair)
+            && tab.operation.is_none()
+            && !ctx.text_edit_focused()
+            && !egui::Popup::is_any_open(ctx)
+        {
+            if tab.mode == Mode::Repair {
+                tab.repair_shortcuts(ctx);
+            }
             if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
                 tab.step_frame(ctx, false);
             }
@@ -1919,6 +2379,11 @@ impl SilverCraft {
 
 impl Workspace {
     fn work_surface(&mut self, ui: &mut Ui, scene: Rect) {
+        if self.mode == Mode::Repair {
+            self.load_repairs(ui.ctx());
+        } else {
+            self.repair.cancel_drag();
+        }
         let left = self.mode != Mode::PositionFocus && scene.width() >= 540.0;
         let right =
             self.mode != Mode::Inspect || self.preferences.show_inspector || self.density.enabled;
@@ -1937,6 +2402,7 @@ impl Workspace {
                 Mode::Capture => self.project_panel(ui),
                 Mode::PositionFocus => self.position_panel(ui),
                 Mode::Inspect => self.inspector(ui),
+                Mode::Repair => self.repair_panel(ui),
                 Mode::Export => self.export_panel(ui),
             });
             preview.max.x = frame.left() - 8.0;
@@ -1945,7 +2411,10 @@ impl Workspace {
             ui.set_clip_rect(ui.clip_rect().intersect(preview));
             self.preview(ui);
         });
-        if preview.height() >= 170.0 && !matches!(self.source, FrameSource::Empty) {
+        if self.mode != Mode::Repair
+            && preview.height() >= 170.0
+            && !matches!(self.source, FrameSource::Empty)
+        {
             self.preview_dock(ui.ctx(), preview);
         }
     }
@@ -1959,7 +2428,7 @@ impl Workspace {
                 if ui.is_sizing_pass() {
                     ctx.request_discard("Measure the preview dock before painting");
                 }
-                ribbon::floating_frame().show(ui, |ui| {
+                ribbon::floating_frame(ui).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.horizontal(|ui| {
                         if ribbon::icon_button(ui, Icon::Fit, "Fit frame", !self.actual_size)
@@ -1975,7 +2444,7 @@ impl Workspace {
                         if ribbon::icon_button(
                             ui,
                             Icon::Proof,
-                            "Positive proof",
+                            self.proof_label(),
                             self.invert_preview,
                         )
                         .clicked()
@@ -1991,13 +2460,16 @@ impl Workspace {
 
 impl eframe::App for SilverCraft {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.packages.poll(ui.ctx());
+        self.packages.poll();
         for tab in &mut self.tabs {
             tab.poll_operation(ui.ctx());
         }
         if ui.ctx().input(|input| input.viewport().close_requested())
-            && self.tabs.iter().any(|tab| tab.series.is_some())
+            && self.tabs.iter().any(|tab| tab.operation.is_some())
         {
+            self.tabs[self.active].status =
+                "An operation is still running. Wait for it to finish before closing SilverCraft."
+                    .into();
             for control in self.tabs.iter().filter_map(|tab| tab.series.as_ref()) {
                 control.request_stop();
             }
@@ -2012,14 +2484,13 @@ impl eframe::App for SilverCraft {
         if self.tabs[self.active].frame_editor.is_none()
             && self.tabs[self.active].series_setup.is_none()
             && !self.settings.is_open()
-            && !self.packages.is_open()
         {
             self.shortcuts(ui.ctx());
         }
         self.appbar(ui);
         self.tabs[self.active].statusbar(ui, self.link_error.as_deref());
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(ribbon::CANVAS))
+            .frame(egui::Frame::NONE.fill(theme::palette(ui).canvas))
             .show(ui, |ui| {
                 if self.tabs[self.active].picking_device {
                     self.start_page(ui);
@@ -2033,20 +2504,17 @@ impl eframe::App for SilverCraft {
                     tab.work_surface(ui, scene);
                 }
             });
-        if let Some(prefs) = self.settings.show(ui.ctx()) {
+        if let Some(prefs) = self.settings.show(
+            ui.ctx(),
+            &mut self.packages,
+            self.tabs.iter().all(|tab| tab.operation.is_none()),
+        ) {
             for tab in &mut self.tabs {
-                tab.preferences = prefs;
-                tab.actual_size = prefs.actual_pixels;
-                tab.invert_preview = prefs.positive_preview;
-                tab.sync_preview(ui.ctx());
+                tab.apply_preferences(ui.ctx(), prefs);
             }
         }
         self.tabs[self.active].show_frame_editor(ui.ctx());
         self.tabs[self.active].show_series_setup(ui.ctx());
-        self.packages.show(
-            ui.ctx(),
-            self.tabs.iter().all(|tab| tab.operation.is_none()),
-        );
     }
 }
 
@@ -2060,24 +2528,83 @@ fn frame_index(count: usize, current: Option<usize>, forward: bool) -> Option<us
     })
 }
 
-fn copy_tiff(source: &Path, destination: &Path) -> io::Result<()> {
-    let directory = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    let mut input = std::fs::File::open(source)?;
-    io::copy(&mut input, &mut temporary)?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist_noclobber(destination)
-        .map_err(|error| error.error)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_notices_distinguish_mounted_empty_and_unrecognized_media_from_the_holder() {
+        assert_eq!(
+            gate_message(Carrier::MountedSlide).unwrap().0,
+            "Mounted slide"
+        );
+        assert_eq!(gate_message(Carrier::Empty).unwrap().0, "Empty film gate");
+        assert!(gate_message(Carrier::Unknown).is_some());
+        assert!(
+            gate_message(Carrier::RestartRequired)
+                .unwrap()
+                .1
+                .contains("0x4d")
+        );
+        assert!(gate_message(Carrier::StripStarting).is_some());
+        assert!(gate_message(Carrier::ExitGate).is_some());
+        assert!(gate_message(Carrier::EpsonHolder).is_none());
+        assert!(gate_message(Carrier::EpsonReflective).is_none());
+        assert!(preview_hint(Some(Carrier::EpsonReflective)).contains("print"));
+        assert!(preview_hint(Some(Carrier::EpsonHolder)).contains("holder"));
+        assert!(gate_message(Carrier::FilmStrip).is_none());
+    }
+
+    #[test]
+    fn inspect_actual_pixels_shows_the_same_single_pixel_as_the_density_meter() {
+        let ctx = egui::Context::default();
+        let mut tab = Workspace::new(&ctx, settings::Preferences::default());
+        let mut rgb = vec![0; 6002 * 10 * 3];
+        // The odd center row and column are skipped by the reduced preview.
+        let offset = (5 * 6002 + 3001) * 3;
+        let sample = [0x12ab, 0x34cd, 0x56ef];
+        rgb[offset..offset + 3].copy_from_slice(&sample);
+        tab.frame = Arc::new(RawFrame::new(6002, 10, rgb).unwrap());
+        tab.source = FrameSource::Replay;
+        tab.mode = Mode::Inspect;
+        tab.actual_size = true;
+        tab.invert_preview = false;
+        tab.density.enabled = true;
+        tab.sync_preview(&ctx);
+        assert!(tab.texture.size()[0] < 6002);
+        let input = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(512., 100.))),
+            events,
+            ..Default::default()
+        };
+        let mut target = Pos2::ZERO;
+        let output = ctx.run_ui(input(vec![]), |ui| {
+            target = ui.available_rect_before_wrap().center() + vec2(0.5, 0.5);
+            tab.preview(ui);
+        });
+        let displayed = output.textures_delta.set.values().flatten().any(|delta| {
+            let egui::ImageData::Color(image) = &delta.image;
+            image.size[0] <= 256 && image.pixels.contains(&Color32::from_rgb(0x12, 0x34, 0x56))
+        });
+        output.drop_without_applying_deltas();
+        assert!(displayed);
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![
+            egui::Event::PointerMoved(target),
+            button(true),
+            button(false),
+        ];
+        ctx.run_ui(input(events), |ui| tab.preview(ui))
+            .drop_without_applying_deltas();
+        let locked = tab.density.locked.unwrap();
+        assert_eq!((locked.x, locked.y, locked.rgb), (3001, 5, sample));
+    }
 
     #[test]
     fn folder_change_clears_geometry_when_destination_settings_are_unavailable() {
