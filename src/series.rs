@@ -30,6 +30,7 @@ pub struct Control {
     pub total: Option<u32>,
     completed: AtomicU32,
     stop: AtomicBool,
+    stop_signal: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     started: AtomicBool,
     activity: std::sync::Mutex<String>,
 }
@@ -56,8 +57,20 @@ impl Control {
             total,
             completed: AtomicU32::new(0),
             stop: AtomicBool::new(false),
+            stop_signal: None,
             started: AtomicBool::new(false),
             activity: Default::default(),
+        }
+    }
+
+    /// Also observe a request-scoped stop signal at every operation boundary.
+    pub(crate) fn with_stop_signal(
+        total: Option<u32>,
+        signal: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            stop_signal: Some(Box::new(signal)),
+            ..Self::new(total)
         }
     }
 
@@ -77,7 +90,7 @@ impl Control {
     }
 
     pub fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.load(Ordering::Relaxed) || self.stop_signal.as_ref().is_some_and(|stop| stop())
     }
 
     pub fn request_stop(&self) {
@@ -153,6 +166,7 @@ fn registered_capture(
         control.check()?;
         control.set_activity(&format!("Finding frame edges at index {index}"));
         refresh();
+        control.check()?;
         let capture = scanner.capture(recipe).map_err(failed)?;
         let frame = &capture.frame;
         let gate = registration::assess(frame.width(), frame.height(), frame.samples());
@@ -580,6 +594,33 @@ mod tests {
             );
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn client_cancellation_during_capture_preserves_the_file_and_prevents_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let token = cancelled.clone();
+        let control = Control::with_stop_signal(None, move || token.load(Ordering::Acquire));
+        let outcome = plan(dir.path())
+            .run(
+                &control,
+                |path| {
+                    cancelled.store(true, Ordering::Release);
+                    save(path)
+                },
+                || Ok(status(0)),
+                |_| panic!("unexpected advance after request cancellation"),
+                || {},
+            )
+            .unwrap();
+        assert_eq!(control.completed(), 1);
+        assert!(matches!(outcome.stop, Some(Stop::Cancelled)));
+        assert_eq!(
+            fs::read(outcome.last_saved.unwrap().0).unwrap(),
+            b"synthetic"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

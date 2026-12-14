@@ -1,21 +1,26 @@
 //! Local Model Context Protocol server. The desktop and server use the same
 //! discovery and export functions and never share mutable GUI state.
 use rmcp::{
-    ErrorData, ServerHandler, ServiceExt,
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
-    schemars, tool, tool_handler, tool_router,
+    schemars,
+    service::RequestContext,
+    tool, tool_handler, tool_router,
 };
 use serde::Deserialize;
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Clone)]
 struct Server {
     output_dir: PathBuf,
     tool_router: ToolRouter<Self>,
+    #[cfg(test)]
+    strip_probe: Option<tokio::sync::mpsc::UnboundedSender<tests::PendingCapture>>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -143,8 +148,8 @@ impl StripArgs {
     }
 }
 
-// If the client cancels its request, stop before the next physical operation.
-struct StopOnDrop(std::sync::Arc<crate::series::Control>);
+// Still stop on handler drop, for example during server shutdown.
+struct StopOnDrop(Arc<crate::series::Control>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
@@ -295,23 +300,58 @@ impl Server {
     async fn scan_strip(
         &self,
         Parameters(args): Parameters<StripArgs>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let total = match args.total() {
             Ok(total) => total,
             Err(error) => return tool_result::<()>(Err(error)),
         };
         let folder = self.output_dir.clone();
-        let control = std::sync::Arc::new(crate::series::Control::new(total));
+        // A cancellation notification signals the request token without
+        // dropping this handler. Check it at every safe point in the worker.
+        let token = context.ct;
+        let control = Arc::new(crate::series::Control::with_stop_signal(total, move || {
+            token.is_cancelled()
+        }));
         let _cancel = StopOnDrop(control.clone());
+        #[cfg(test)]
+        if let Some(probe) = &self.strip_probe {
+            let (finish, pending) = tokio::sync::oneshot::channel();
+            probe
+                .send(tests::PendingCapture { control, finish })
+                .unwrap();
+            pending.await.unwrap();
+            return tool_result(Ok(()));
+        }
         let result = tokio::task::spawn_blocking(move || {
+            if control.stop_requested() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Series canceled.",
+                ));
+            }
             let scanner = crate::inspect_scanner(&args.location)?;
             let plan = crate::series::Plan {
-                folder:&folder, prefix:&args.prefix, first_number:1, focus:None, options: Default::default(),
+                folder: &folder,
+                prefix: &args.prefix,
+                first_number: 1,
+                focus: None,
+                options: Default::default(),
             };
             let outcome = crate::series::scan_strip(&scanner, plan, &control, || {})?;
-            let last = outcome.last_saved.as_ref().and_then(|(path,_)| path.file_name()).and_then(|name|name.to_str());
-            Ok::<_,io::Error>(serde_json::json!({"completed":control.completed(),"last_filename":last,"stop":outcome.stop}))
-        }).await.map_err(|e| ErrorData::internal_error(e.to_string(),None))?;
+            let last = outcome
+                .last_saved
+                .as_ref()
+                .and_then(|(path, _)| path.file_name())
+                .and_then(|name| name.to_str());
+            Ok(serde_json::json!({
+                "completed": control.completed(),
+                "last_filename": last,
+                "stop": outcome.stop
+            }))
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         let stopped = result
             .as_ref()
             .is_ok_and(|payload| !payload["stop"].is_null());
@@ -411,6 +451,8 @@ pub fn serve(dir: &Path) -> io::Result<()> {
     let server = Server {
         output_dir,
         tool_router: Server::tool_router(),
+        #[cfg(test)]
+        strip_probe: None,
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -428,6 +470,53 @@ pub fn serve(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) struct PendingCapture {
+        pub control: Arc<crate::series::Control>,
+        pub finish: tokio::sync::oneshot::Sender<()>,
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_reaches_a_live_request_before_the_handler_returns() {
+        use tokio::{
+            io::AsyncWriteExt,
+            time::{Duration, timeout},
+        };
+        let (probe, mut captures) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server {
+            output_dir: PathBuf::new(),
+            tool_router: Server::tool_router(),
+            strip_probe: Some(probe),
+        };
+        let (mut client, transport) = tokio::io::duplex(16 * 1024);
+        let serving = tokio::spawn(async move {
+            server
+                .serve(transport)
+                .await
+                .unwrap()
+                .waiting()
+                .await
+                .unwrap()
+        });
+        timeout(Duration::from_secs(5), async {
+            client.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"synthetic","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"scan_strip","arguments":{"location":"synthetic","prefix":"Frame","until_stop":true}}}
+"#).await.unwrap();
+            let pending = captures.recv().await.unwrap();
+            assert!(!pending.control.stop_requested());
+            client.write_all(br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"Operator stop"}}
+"#).await.unwrap();
+            while !pending.control.stop_requested() {
+                tokio::task::yield_now().await;
+            }
+            // The drop guard cannot have caused this stop. The same request
+            // still owns the other end of the pending capture.
+            pending.finish.send(()).unwrap();
+            drop(client);
+            serving.await.unwrap();
+        }).await.expect("MCP cancellation did not reach the active series");
+    }
 
     #[test]
     fn output_is_a_portable_child_filename() {
