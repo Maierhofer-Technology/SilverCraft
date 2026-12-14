@@ -101,6 +101,25 @@ fn provenance(text: &str) -> (&'static str, bool) {
 /// Pair a user-confirmed, registered infrared image with untouched RGB16.
 /// Passing the same path twice selects the second image directory explicitly.
 pub fn pair_infrared(source: &Path, infrared: &Path, output: &Path) -> io::Result<ExportReport> {
+    pair(source, infrared, output, None)
+}
+
+/// Pair only if the source still contains the original frame shown on screen.
+pub fn pair_infrared_checked(
+    source: &Path,
+    infrared: &Path,
+    output: &Path,
+    displayed: &crate::RawFrame,
+) -> io::Result<ExportReport> {
+    pair(source, infrared, output, Some(displayed))
+}
+
+fn pair(
+    source: &Path,
+    infrared: &Path,
+    output: &Path,
+    displayed: Option<&crate::RawFrame>,
+) -> io::Result<ExportReport> {
     let mut primary = decoder(source)?;
     let dimensions @ (width, height) = primary.dimensions().map_err(io::Error::other)?;
     let total = packed_plane_size(width, height, 4)
@@ -140,6 +159,11 @@ pub fn pair_infrared(source: &Path, infrared: &Path, output: &Path) -> io::Resul
     if (frame.width(), frame.height()) != dimensions {
         return Err(invalid(
             "The RGB dimensions changed during pairing. Reopen the frame.",
+        ));
+    }
+    if displayed.is_some_and(|original| original != &frame) {
+        return Err(invalid(
+            "The RGB source changed. Reopen the frame before pairing infrared.",
         ));
     }
     if frame.infrared_samples().is_some() {
@@ -445,6 +469,34 @@ mod tests {
         assert!(text.contains("RGB source: SilverCraft repaired RGB16 derivative"));
         assert!(text.contains("Synthetic"));
         assert_eq!(provenance(&text), (REPAIRED, true));
+    }
+
+    #[test]
+    fn checked_pairing_rejects_a_same_size_replacement_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("rgb.tiff");
+        let infrared = dir.path().join("ir.tiff");
+        let output = dir.path().join("paired.tiff");
+        synthetic(&original, false);
+        let displayed = open_rgb16_tiff(&original).unwrap();
+        let mut replacement = displayed.samples().to_vec();
+        replacement[0] ^= 1;
+        TiffEncoder::new(File::create(&original).unwrap())
+            .unwrap()
+            .write_image::<colortype::RGB16>(7, 7, &replacement)
+            .unwrap();
+        TiffEncoder::new(File::create(&infrared).unwrap())
+            .unwrap()
+            .write_image::<colortype::Gray16>(7, 7, &[42; 49])
+            .unwrap();
+
+        assert!(pair_infrared_checked(&original, &infrared, &output, &displayed).is_err());
+        assert!(!output.exists());
+        let reopened = open_rgb16_tiff(&original).unwrap();
+        pair_infrared_checked(&original, &infrared, &output, &reopened).unwrap();
+        let paired = open_rgb16_tiff(&output).unwrap();
+        assert_eq!(paired.samples(), replacement);
+        assert_eq!(paired.infrared_samples().unwrap(), &[42; 49]);
     }
 
     #[test]
