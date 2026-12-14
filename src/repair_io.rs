@@ -165,7 +165,7 @@ pub fn pair_infrared(source: &Path, infrared: &Path, output: &Path) -> io::Resul
         }
         _ => return Err(invalid("Infrared samples must be unsigned integers.")),
     };
-    let frame = frame.with_infrared(samples)?;
+    let frame = frame.with_registered_infrared(samples)?;
     let location = if embedded {
         "the second TIFF image"
     } else {
@@ -245,8 +245,7 @@ fn export(source: &Path, output: &Path, edits: Edits<'_>) -> io::Result<ExportRe
     if recipe.is_empty() {
         return Err(invalid("Save a dust or scratch repair before exporting."));
     }
-    let request = crate::recipes::parse_request(&original);
-    let rendered = recipe.render_capture(&frame, request.as_ref())?;
+    let rendered = recipe.render(&frame)?;
     if rendered.count == 0 || rendered.frame.samples() == frame.samples() {
         return Err(invalid(
             "The current repair does not change any RGB samples.",

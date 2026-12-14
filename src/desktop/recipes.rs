@@ -375,6 +375,28 @@ mod tests {
     }
 
     #[test]
+    fn infrared_suspends_crop_and_focus_without_overwriting_folder_defaults() {
+        let ctx = egui::Context::default();
+        let mut tab = Workspace::new(&ctx, Preferences::default());
+        tab.folder_settings.manual_focus = Some(12);
+        tab.folder_settings.scan_area = Some(silvercraft::ScanArea {
+            x_um: 500,
+            y_um: 400,
+            width_um: 35_000,
+            height_um: 23_000,
+        });
+        tab.capture_infrared = true;
+        assert!(tab.scan_options().infrared);
+        assert!(tab.scan_options().area.is_none());
+        assert_eq!(tab.capture_focus(), Some(1));
+        assert_eq!(tab.scan_focus_label(), "Infrared · Focus 1");
+        tab.capture_infrared = false;
+        assert!(!tab.scan_options().infrared);
+        assert_eq!(tab.scan_options().area.unwrap().width_um, 35_000);
+        assert_eq!(tab.scan_focus_label(), "Manual focus 12");
+    }
+
+    #[test]
     fn changing_source_clears_live_preview_and_geometry_but_keeps_saved_frames_and_folder() {
         let ctx = egui::Context::default();
         let mut tab = Workspace::new(&ctx, Preferences::default());

@@ -158,6 +158,8 @@ fn assert_archive(path: &Path, rgb: &[u16], ir: &[u16]) {
     assert_eq!((frame.width(), frame.height()), (1775, 1196));
     assert!(frame.samples() == rgb);
     assert!(frame.infrared_samples() == Some(ir));
+    assert!(frame.infrared_requires_alignment());
+    assert!(silvercraft::is_synthetic_tiff(path));
 }
 
 #[test]

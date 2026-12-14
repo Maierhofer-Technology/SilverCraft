@@ -216,21 +216,15 @@ impl Recipe {
         Ok(())
     }
 
+    /// Registration follows the frame itself, including when a caller opens a
+    /// native archive without reading the separate acquisition recipe.
     pub fn render(&self, source: &RawFrame) -> io::Result<Rendered> {
-        self.render_capture(source, None)
-    }
-
-    pub fn render_capture(
-        &self,
-        source: &RawFrame,
-        request: Option<&crate::recipes::Recipe>,
-    ) -> io::Result<Rendered> {
         self.validate(source)?;
         let width = source.width() as usize;
         let mut mask = vec![0; source.samples().len() / 3];
         if let (Some(sensitivity), Some(ir)) = (self.infrared(), source.infrared_samples()) {
             let aligned;
-            let working_ir = if request.is_some_and(crate::recipes::Recipe::native_infrared) {
+            let working_ir = if source.infrared_requires_alignment() {
                 aligned = crate::ir_alignment::for_mask(
                     source.width(),
                     source.height(),
@@ -412,6 +406,10 @@ fn fingerprint(source: &RawFrame) -> String {
     let mut hash = Sha256::new();
     hash.update(source.width().to_le_bytes());
     hash.update(source.height().to_le_bytes());
+    // Keep preexisting hand-registered archive fingerprints compatible.
+    if source.infrared_requires_alignment() {
+        hash.update(b"SilverCraft native IR v1");
+    }
     let mut bytes = [0; 8192];
     for plane in [Some(source.samples()), source.infrared_samples()]
         .into_iter()
@@ -559,8 +557,22 @@ mod tests {
         }
         RawFrame::new(15, 15, rgb)
             .unwrap()
-            .with_infrared(ir)
+            .with_registered_infrared(ir)
             .unwrap()
+    }
+
+    #[test]
+    fn native_infrared_cannot_bypass_registration_in_direct_renders() {
+        let registered = synthetic();
+        let ir = registered.infrared_samples().unwrap().to_vec();
+        let native = registered.clone().with_infrared(ir).unwrap();
+        assert_ne!(fingerprint(&native), fingerprint(&registered));
+        let mut recipe = Recipe::default();
+        recipe.set_infrared(Some(50)).unwrap();
+        assert!(recipe.render(&native).is_err());
+        assert!(recipe.render(&registered).is_ok());
+        recipe.set_infrared(None).unwrap();
+        assert!(recipe.render(&native).is_ok());
     }
 
     #[test]
@@ -596,7 +608,7 @@ mod tests {
                 (0..15).map(move |x| 300 + 50 * y + x * 10 + if x >= 7 { 40_000 } else { 0 })
             })
             .collect();
-        let source = synthetic().with_infrared(ir).unwrap();
+        let source = synthetic().with_registered_infrared(ir).unwrap();
         let mut recipe = Recipe::default();
         recipe.set_infrared(Some(100)).unwrap();
         assert_eq!(recipe.render(&source).unwrap().count, 0);
@@ -678,11 +690,14 @@ mod tests {
         recipe.clear();
         assert!(recipe.save(&path, &frame).is_err());
         assert_eq!(Recipe::load(&path, &frame).unwrap().infrared(), Some(90));
-        let different_ir = frame.clone().with_infrared(vec![123; 225]).unwrap();
+        let different_ir = frame
+            .clone()
+            .with_registered_infrared(vec![123; 225])
+            .unwrap();
         assert!(Recipe::load(&path, &different_ir).is_err());
         let different_rgb = RawFrame::new(15, 15, vec![1; 675])
             .unwrap()
-            .with_infrared(frame.infrared_samples().unwrap().to_vec())
+            .with_registered_infrared(frame.infrared_samples().unwrap().to_vec())
             .unwrap();
         assert!(Recipe::load(&path, &different_rgb).is_err());
         assert_eq!(fs::read(path).unwrap(), b"source placeholder");

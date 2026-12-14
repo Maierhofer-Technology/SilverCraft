@@ -893,6 +893,9 @@ impl Workspace {
     }
 
     fn scan_focus_label(&self) -> String {
+        if self.capture_infrared {
+            return "Infrared · Focus 1".into();
+        }
         self.folder_settings.manual_focus.map_or_else(
             || "Profile focus 1".into(),
             |value| format!("Manual focus {value}"),
@@ -1059,7 +1062,8 @@ impl Workspace {
         self.folder_settings.next_number = number.saturating_add(1);
         let focus = self.capture_focus();
         let options = self.scan_options();
-        let mut message = format!("Scanning at {} ppi…", options.resolution_ppi);
+        let channels = if options.infrared { "RGB + IR" } else { "RGB" };
+        let mut message = format!("Scanning {channels} at {} ppi…", options.resolution_ppi);
         if self.strip_scanner().is_some() {
             message.push_str(" After a restart the film gate may take over a minute to settle.");
         } else if scanner.is_mounted_slide() {
@@ -1206,6 +1210,13 @@ impl Workspace {
                         requested: None,
                     })
                 });
+            }
+            if self.capture_infrared {
+                ui.vertical(|ui| {
+                    ui.strong("Infrared · Focus 1");
+                    ui.small("Clear Include infrared to set focus.");
+                });
+                return;
             }
             ui.add_enabled_ui(focus, |ui| {
                 ui.vertical(|ui| {

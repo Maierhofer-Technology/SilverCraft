@@ -209,7 +209,7 @@ pub fn export_rgb16le_with_infrared(
     let infrared_size = total_size / 4;
     let rgb_samples = read_le16_samples(rgb, total_size - infrared_size, "RGB16LE")?;
     let ir_samples = read_le16_samples(infrared, infrared_size, "infrared16LE")?;
-    let frame = RawFrame::new(width, height, rgb_samples)?.with_infrared(ir_samples)?;
+    let frame = RawFrame::new(width, height, rgb_samples)?.with_registered_infrared(ir_samples)?;
     write_verified_tiff(&frame, output, FrameOrigin::ExternalRgbi16Le)
 }
 
@@ -1181,6 +1181,9 @@ fn crop_frame(frame: &RawFrame, area: &PixelArea) -> io::Result<RawFrame> {
     }
     let cropped = RawFrame::new(area.width as u32, area.height as u32, rgb)?;
     match ir {
+        Some(samples) if !frame.infrared_requires_alignment() => {
+            cropped.with_registered_infrared(samples)
+        }
         Some(samples) => cropped.with_infrared(samples),
         None => Ok(cropped),
     }
@@ -1563,7 +1566,11 @@ pub fn open_rgb16_tiff_with_shading(
                 "The infrared TIFF image has an unsupported sample format.",
             ));
         };
-        frame = frame.with_infrared(samples)?;
+        frame = if native_ir {
+            frame.with_infrared(samples)?
+        } else {
+            frame.with_registered_infrared(samples)?
+        };
     }
     Ok((frame, shading))
 }
@@ -1748,10 +1755,10 @@ fn write_staged_tiff(
     }
     let infrared = frame.infrared_samples();
     let native_ir = recipe.is_some_and(Recipe::native_infrared);
-    if native_ir && infrared.is_none() {
+    if native_ir != frame.infrared_requires_alignment() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Missing requested native infrared plane.",
+            "The infrared plane does not match the capture request.",
         ));
     }
     if infrared.is_some() {
@@ -2341,7 +2348,7 @@ mod tests {
     fn scan_crop_preserves_registered_rgb_and_ir_samples() {
         let frame = RawFrame::new(4, 3, (0..36).collect())
             .unwrap()
-            .with_infrared((100..112).collect())
+            .with_registered_infrared((100..112).collect())
             .unwrap();
         let mut area = ScanArea {
             x_um: 100,
