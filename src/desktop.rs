@@ -33,6 +33,12 @@ use std::{
     },
 };
 
+// Zenity starts in the requested directory. A missing project (for
+// example, a disconnected volume) must not prevent the chooser opening.
+fn dialog_directory(path: Option<&Path>) -> Option<&Path> {
+    path.filter(|p| p.is_dir())
+}
+
 enum Operation {
     Saved {
         path: PathBuf,
@@ -612,7 +618,7 @@ impl Workspace {
             return;
         }
         let mut dialog = rfd::FileDialog::new().set_title("Choose a scan folder");
-        if let Some(folder) = &self.folder {
+        if let Some(folder) = dialog_directory(self.folder.as_deref()) {
             dialog = dialog.set_directory(folder);
         }
         if let Some(folder) = dialog.pick_folder() {
@@ -2531,6 +2537,19 @@ fn frame_index(count: usize, current: Option<usize>, forward: bool) -> Option<us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialogs_ignore_missing_folders_and_regular_files() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("roll");
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(dialog_directory(Some(&folder)), Some(folder.as_path()));
+        std::fs::remove_dir(&folder).unwrap();
+        assert!(dialog_directory(Some(&folder)).is_none());
+        std::fs::write(&folder, b"synthetic").unwrap();
+        assert!(dialog_directory(Some(&folder)).is_none());
+        assert!(dialog_directory(None).is_none());
+    }
 
     #[test]
     fn gate_notices_distinguish_mounted_empty_and_unrecognized_media_from_the_holder() {
