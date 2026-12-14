@@ -4,7 +4,7 @@ use crate::{
     calibration::{
         CALIBRATION_ROW_BYTES, CALIBRATION_ROWS, SENSOR_COLUMNS, ShadingCalibration, decode_shading,
     },
-    controls::{Channels, Settings, capabilities, geometry},
+    controls::{Channels, Settings, capabilities, geometry, infrared_capabilities},
     focus::{self, FocusStatus, FocusVerification},
     identity_transaction::{poll_completion_status, prefix, wait_for_completion},
     transport::{IdentifiedScanner, Transport},
@@ -62,6 +62,7 @@ pub(crate) fn capture_mounted(scanner: IdentifiedScanner) -> io::Result<CurrentF
 enum CaptureMode {
     CurrentGate(Option<u8>),
     Mounted,
+    InfraredStrip,
 }
 
 /// Run one verified profile on the current gate or on a front-mounted slide.
@@ -78,6 +79,20 @@ pub fn capture_configured(
     } else {
         CaptureMode::CurrentGate(focus)
     };
+    capture_mode(scanner, mode, settings)
+}
+
+/// One 1,250 ppi RGB16 and IR16 exposure on a settled loaded strip.
+/// The channel grids have equal dimensions. Optical registration is unverified.
+pub fn capture_infrared_strip(scanner: IdentifiedScanner) -> io::Result<CurrentFrame> {
+    capture_mode(scanner, CaptureMode::InfraredStrip, Settings::default())
+}
+
+fn capture_mode(
+    scanner: IdentifiedScanner,
+    mode: CaptureMode,
+    settings: Settings,
+) -> io::Result<CurrentFrame> {
     let mut usb = scanner.into_scan_transport()?;
     let result = acquire_image_bytes(&mut usb, mode, settings);
     let release = usb.release();
@@ -88,7 +103,12 @@ pub fn capture_configured(
         release?;
     }
     Ok(CurrentFrame {
-        frame: decode_color_rows(&data.image, data.width, data.height)?,
+        frame: decode_rows(
+            &data.image,
+            data.width,
+            data.height,
+            matches!(mode, CaptureMode::InfraredStrip),
+        )?,
         dpi: settings.resolution_ppi,
         shading: data.shading,
         focus: data.focus,
@@ -185,27 +205,54 @@ fn apply_fixed_exposure(usb: &mut impl Transport) -> io::Result<()> {
     write_command_data(usb, 0xdc, &EXPOSURE)
 }
 
-fn set_rgb_mode(usb: &mut impl Transport, settings: Settings) -> io::Result<()> {
+fn set_image_mode(
+    usb: &mut impl Transport,
+    settings: Settings,
+    mode: CaptureMode,
+) -> io::Result<()> {
     let [low, high] = u16::try_from(settings.resolution_ppi)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid profile resolution."))?
         .to_le_bytes();
-    // Only the measured RGB16 mode is available. The remaining fields keep
-    // their observed bytes and have no corresponding application controls.
+    // Independent observation isolated byte 4 of the mode payload.
+    // The setup still uses the three existing RGB channel keys.
+    let channel_mode = match mode {
+        CaptureMode::InfraredStrip => 0x90,
+        CaptureMode::Mounted | CaptureMode::CurrentGate(_) => 0x80,
+    };
     write_command_data(
         usb,
         0x15,
         &[
-            0, 0x0f, low, high, 0x80, 0x20, 0x04, 0, 1, 0, 0, 0, 0, 0x80, 0x10, 0,
+            0,
+            0x0f,
+            low,
+            high,
+            channel_mode,
+            0x20,
+            0x04,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0x80,
+            0x10,
+            0,
         ],
     )
 }
 
-fn setup_profile(usb: &mut impl Transport, settings: Settings) -> io::Result<()> {
+fn setup_profile(
+    usb: &mut impl Transport,
+    settings: Settings,
+    mode: CaptureMode,
+) -> io::Result<()> {
     verify_configuration(usb)?;
     configure_channels(usb, settings)?;
     set_frame_window(usb)?;
     apply_fixed_exposure(usb)?;
-    set_rgb_mode(usb, settings)?;
+    set_image_mode(usb, settings, mode)?;
     wait_for_scan_phase(usb, "before the film status check")
 }
 
@@ -215,6 +262,13 @@ fn acquire_image_bytes(
     settings: Settings,
 ) -> io::Result<FrameBytes> {
     let (width, height) = geometry(settings.resolution_ppi)?;
+    let infrared = matches!(mode, CaptureMode::InfraredStrip);
+    if infrared && settings != Settings::default() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The infrared strip profile has fixed capture settings.",
+        ));
+    }
     let high_resolution = settings.resolution_ppi != 1250;
     if high_resolution
         && (!matches!(mode, CaptureMode::Mounted) || settings.relative_exposure_percent != 100)
@@ -228,7 +282,7 @@ fn acquire_image_bytes(
     let before_scan = match mode {
         CaptureMode::Mounted => {
             let first = require_mounted(usb)?;
-            setup_profile(usb, settings)?;
+            setup_profile(usb, settings, mode)?;
             if require_mounted(usb)? != first {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -237,8 +291,19 @@ fn acquire_image_bytes(
             }
             None
         }
+        CaptureMode::InfraredStrip => {
+            setup_profile(usb, settings, mode)?;
+            // Reject startup, slide and left-exit states. Require readback of
+            // the fixed focus on the same loaded index before any exposure.
+            let current = focus::read_status(usb)?;
+            Some(focus::set_and_verify(
+                usb,
+                current,
+                infrared_capabilities().focus,
+            )?)
+        }
         CaptureMode::CurrentGate(position) => {
-            setup_profile(usb, settings)?;
+            setup_profile(usb, settings, mode)?;
             let scan_config = scan_gate(usb, RESTART_INTERVAL)?;
             if position.is_none() && scan_config == LEFT_EXIT_STATUS {
                 // This separately measured gate has no loaded-strip focus readback.
@@ -310,7 +375,7 @@ fn acquire_image_bytes(
     require_profile_reply("image geometry", &reply[..6], expected.as_flattened())?;
     wait_for_scan_phase(usb, "before image data")?;
 
-    let mut remaining = 3 * height;
+    let mut remaining = if infrared { 4 } else { 3 } * height;
     let row_bytes = 2 + payload;
     let mut image = Vec::with_capacity((row_bytes * remaining) as usize);
     while remaining > 0 {
@@ -456,13 +521,18 @@ pub(crate) fn wait_until_ready(usb: &mut impl Transport) -> io::Result<()> {
     ))
 }
 
+#[cfg(test)]
 fn decode_color_rows(wire: &[u8], width: u16, height: u16) -> io::Result<RawFrame> {
+    decode_rows(wire, width, height, false)
+}
+
+fn decode_rows(wire: &[u8], width: u16, height: u16, infrared: bool) -> io::Result<RawFrame> {
     let columns = usize::from(width);
     let rows = usize::from(height);
     let row_bytes = 2 + columns * 2;
     let wire_bytes = row_bytes
         .checked_mul(rows)
-        .and_then(|bytes| bytes.checked_mul(3));
+        .and_then(|bytes| bytes.checked_mul(if infrared { 4 } else { 3 }));
     if wire_bytes != Some(wire.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -471,12 +541,14 @@ fn decode_color_rows(wire: &[u8], width: u16, height: u16) -> io::Result<RawFram
     }
 
     let mut samples = vec![0; columns * rows * 3];
-    let mut next_row = [0; 3];
+    let mut ir = Vec::with_capacity(if infrared { columns * rows } else { 0 });
+    let mut next_row = [0; 4];
     for row in wire.chunks_exact(row_bytes) {
         let channel = match &row[..2] {
             b"RR" => 0,
             b"GG" => 1,
             b"BB" => 2,
+            b"II" if infrared => 3,
             tag => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -491,15 +563,25 @@ fn decode_color_rows(wire: &[u8], width: u16, height: u16) -> io::Result<RawFram
                 format!("More than {rows} rows with color tag {:02x?}", &row[..2]),
             ));
         }
-        let first = y * columns * 3 + channel;
-        for (x, &word) in row[2..].as_chunks::<2>().0.iter().enumerate() {
-            samples[first + x * 3] = u16::from_le_bytes(word);
+        let words = row[2..].as_chunks::<2>().0;
+        if channel == 3 {
+            ir.extend(words.iter().copied().map(u16::from_le_bytes));
+        } else {
+            let first = y * columns * 3 + channel;
+            for (x, &word) in words.iter().enumerate() {
+                samples[first + x * 3] = u16::from_le_bytes(word);
+            }
         }
         next_row[channel] += 1;
     }
 
     // The total byte count and individual channel limits establish equal counts.
-    RawFrame::new(u32::from(width), u32::from(height), samples)
+    let frame = RawFrame::new(u32::from(width), u32::from(height), samples)?;
+    if infrared {
+        frame.with_infrared(ir)
+    } else {
+        Ok(frame)
+    }
 }
 
 #[cfg(test)]
@@ -1402,5 +1484,140 @@ mod tests {
             assert_eq!(usb.commands.iter().filter(|cmd| cmd[0] == 0x1b).count(), 1);
             assert_eq!(usb.commands.iter().filter(|cmd| cmd[0] == 0xdd).count(), 2);
         }
+    }
+    #[test]
+    fn infrared_requires_settled_strip_and_one_verified_focus() {
+        let focused = [0, 0, 0, 1, 30, 0, 0x0d, 1];
+        for wrong in [
+            STARTUP_STATUS,
+            MOUNTED_STATUS,
+            EMPTY_STATUS,
+            LEFT_EXIT_STATUS,
+            [0, 0, 0, 1, 30, 0, 0x4d, 1],
+        ] {
+            let mut usb = scan_fixture(wrong, Some(focused), 2);
+            assert!(
+                acquire_image_bytes(&mut usb, CaptureMode::InfraredStrip, Settings::default())
+                    .is_err()
+            );
+            assert!(!usb.commands.iter().any(|cmd| matches!(cmd[0], 0xd1 | 0x1b)));
+        }
+        let mut usb = scan_fixture(SETTLED, Some([0, 0, 1, 1, 30, 0, 0x0d, 1]), 2);
+        assert!(
+            acquire_image_bytes(&mut usb, CaptureMode::InfraredStrip, Settings::default()).is_err()
+        );
+        assert!(!usb.commands.iter().any(|cmd| cmd[0] == 0x1b));
+        let mut baseline = scan_fixture(SETTLED, Some(focused), 2);
+        assert!(
+            acquire_image_bytes(
+                &mut baseline,
+                CaptureMode::CurrentGate(Some(1)),
+                Settings::default()
+            )
+            .is_err()
+        );
+        let mut infrared = scan_fixture(SETTLED, Some(focused), 2);
+        assert!(
+            acquire_image_bytes(
+                &mut infrared,
+                CaptureMode::InfraredStrip,
+                Settings::default()
+            )
+            .is_err()
+        );
+        let payload = baseline
+            .commands
+            .iter_mut()
+            .find(|cmd| cmd[0] == 0x15)
+            .unwrap();
+        assert_eq!(payload[6 + 4], 0x80);
+        payload[6 + 4] = 0x90;
+        assert_eq!(baseline.commands, infrared.commands);
+        assert_eq!(
+            infrared
+                .commands
+                .iter()
+                .filter(|cmd| cmd[0] == 0x1b)
+                .count(),
+            1
+        );
+        assert_eq!(
+            infrared
+                .commands
+                .iter()
+                .filter(|cmd| cmd[0] == 0xd1)
+                .collect::<Vec<_>>(),
+            [&[0xd1, 0, 0, 0, 4, 0, 0x10, 1, 0, 0]]
+        );
+    }
+
+    #[test]
+    fn infrared_strip_preserves_all_tagged_samples_across_transfer_boundaries() {
+        let mut usb = capture_fixture(SETTLED, Some([0, 0, 0, 1, 30, 0, 0x0d, 1]));
+        let index = usb.chunks.iter().position(|(n, _)| *n == 18).unwrap();
+        usb.chunks.truncate(index + 1);
+        usb.statuses.truncate(usb.statuses.len() - 15 * 3);
+        let mut rows = Vec::new();
+        for (tag, value) in [
+            (b"RR", 0x0123u16),
+            (b"GG", 0x4567),
+            (b"BB", 0x89ab),
+            (b"II", 0xcdef),
+        ] {
+            rows.extend_from_slice(tag);
+            rows.extend(value.to_le_bytes().repeat(1775));
+        }
+        let payload = rows.repeat(1196);
+        assert_eq!(payload.len(), 16992768);
+        for block in payload.chunks(255 * 3552) {
+            queue_payload(&mut usb, block);
+        }
+        usb.statuses.push_back(0);
+        usb.receive(8, Some(&SETTLED));
+        let data =
+            acquire_image_bytes(&mut usb, CaptureMode::InfraredStrip, Settings::default()).unwrap();
+        assert_eq!(data.image, payload);
+        let frame = decode_rows(&data.image, WIDTH, HEIGHT, true).unwrap();
+        assert_eq!(frame.samples().len(), 6368700);
+        assert!(
+            frame
+                .samples()
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|&rgb| rgb == [0x0123, 0x4567, 0x89ab])
+        );
+        let ir = frame.infrared_samples().unwrap();
+        assert_eq!(ir.len(), 2122900);
+        assert!(ir.iter().all(|&value| value == 0xcdef));
+        let focus = data.focus.unwrap();
+        assert_eq!(focus.before_scan.current, 1);
+        assert_eq!(focus.after_scan.unwrap().current, 0);
+        assert_eq!(
+            usb.commands
+                .iter()
+                .filter(|cmd| **cmd == [8, 0, 0, 0, 255, 0])
+                .count(),
+            18
+        );
+        assert_eq!(
+            usb.commands
+                .iter()
+                .filter(|cmd| **cmd == [8, 0, 0, 0, 194, 0])
+                .count(),
+            1
+        );
+        assert_eq!(usb.commands.iter().filter(|cmd| cmd[0] == 0x1b).count(), 1);
+        assert!(usb.statuses.is_empty() && usb.chunks.is_empty());
+    }
+
+    #[test]
+    fn infrared_rows_reject_missing_duplicate_or_unknown_tags() {
+        let wire = b"IIaaRRbbBBccGGdd";
+        assert!(decode_rows(wire, 1, 1, true).is_ok());
+        assert!(decode_rows(&wire[..12], 1, 1, true).is_err());
+        assert!(decode_rows(b"RRaaRRbbBBccGGdd", 1, 1, true).is_err());
+        assert!(decode_rows(b"XXaaRRbbBBccGGdd", 1, 1, true).is_err());
+        assert!(decode_rows(&wire[..12], 1, 1, false).is_err());
     }
 }

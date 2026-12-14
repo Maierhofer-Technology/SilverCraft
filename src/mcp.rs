@@ -74,6 +74,10 @@ struct ScanArgs {
     exposure_percent: Option<u8>,
     /// Optional manual focus, 1 through 30 on the measured filmstrip.
     focus: Option<u8>,
+    /// Require a separate infrared image in the TIFF. Only for a full 1250 ppi
+    /// strip frame at focus 1. Omit exposure_percent and mounted_slide.
+    #[serde(default)]
+    infrared: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -133,6 +137,10 @@ struct StripArgs {
     count: Option<u32>,
     /// Continue until transport cannot be confirmed. The film can leave the rollers.
     until_stop: Option<bool>,
+    /// Require infrared in every saved TIFF at 1250 ppi and focus 1.
+    /// An infrared acquisition failure stops the series.
+    #[serde(default)]
+    infrared: bool,
 }
 
 impl StripArgs {
@@ -225,7 +233,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Scan a strip frame on the reflecta RPS 10M at 1250 ppi. For a mounted slide, set mounted_slide to true and omit focus. Starts one optical scan without film transport and saves a verified new RGB16 TIFF."
+        description = "Scan a strip frame on the reflecta RPS 10M at 1250 ppi. Set infrared to true to require an additional IR image at focus 1. For a mounted slide, set mounted_slide to true and omit focus and infrared. Starts one optical scan without film transport and saves a verified new RGB16 TIFF."
     )]
     async fn scan_current_frame(
         &self,
@@ -239,11 +247,12 @@ impl Server {
                         args.location.as_deref(),
                         &path,
                         args.mounted_slide.unwrap_or(false),
-                        args.focus,
+                        args.focus.or(args.infrared.then_some(1)),
                         crate::ScanOptions {
                             resolution_ppi: args.resolution_ppi.unwrap_or(1250),
                             slide_exposure_percent: args.exposure_percent,
                             area: None,
+                            infrared: args.infrared,
                         },
                     )
                 })
@@ -294,7 +303,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Scan a 35 mm filmstrip at 1250 ppi, save each verified RGB16 frame and advance between frames. At index 0, optical scans search for the first image from the leader using up to two extra full steps and limited fine adjustments. The run stops if alignment is unclear. Supervise the scanner. The film can leave the rollers, especially with until_stop.",
+        description = "Scan a 35 mm filmstrip at 1250 ppi, save each verified RGB16 frame and advance between frames. Set infrared to true to require an IR image in every TIFF at focus 1. At index 0, optical scans search for the first image from the leader using up to two extra full steps and limited fine adjustments. The run stops on errors or uncertain alignment. Supervise the scanner. The film can leave the rollers, especially with until_stop.",
         annotations(destructive_hint = true, idempotent_hint = false)
     )]
     async fn scan_strip(
@@ -335,8 +344,11 @@ impl Server {
                 folder: &folder,
                 prefix: &args.prefix,
                 first_number: 1,
-                focus: None,
-                options: Default::default(),
+                focus: args.infrared.then_some(1),
+                options: crate::ScanOptions {
+                    infrared: args.infrared,
+                    ..Default::default()
+                },
             };
             let outcome = crate::series::scan_strip(&scanner, plan, &control, || {})?;
             let last = outcome

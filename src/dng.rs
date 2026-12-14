@@ -75,7 +75,11 @@ fn write(frame: &RawFrame, output: &Path, provenance: Option<&str>) -> io::Resul
     let mut file = prepare_output_file(output)?;
     let mut description = DESCRIPTION.to_owned();
     for line in provenance.into_iter().flat_map(str::lines) {
-        if line != INFRARED_LINK && line.is_ascii() && !line.contains('\0') {
+        if line != INFRARED_LINK
+            && line != crate::NATIVE_IR_LINK
+            && line.is_ascii()
+            && !line.contains('\0')
+        {
             description.push('\n');
             description.push_str(line);
         }

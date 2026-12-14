@@ -189,7 +189,7 @@ fn pair(
         }
         _ => return Err(invalid("Infrared samples must be unsigned integers.")),
     };
-    let frame = frame.with_infrared(samples)?;
+    let frame = frame.with_registered_infrared(samples)?;
     let location = if embedded {
         "the second TIFF image"
     } else {
@@ -201,7 +201,14 @@ fn pair(
     );
     append_carrier(&mut description, has_mounted_slide_marker(&original));
     if let Some(request) = crate::recipes::parse_request(&original) {
-        crate::recipes::append_request(&mut description, &request)?;
+        // A newly paired image can be a derivative of a native RGBI capture.
+        // Its new IR plane is user-registered, independent of the source request.
+        if request.native_infrared() {
+            description.push_str("\nParent ");
+            description.push_str(&serde_json::to_string(&request).map_err(io::Error::other)?);
+        } else {
+            crate::recipes::append_request(&mut description, &request)?;
+        }
     }
     write_verified_tiff(
         &frame,

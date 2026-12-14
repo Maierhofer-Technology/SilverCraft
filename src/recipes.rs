@@ -63,7 +63,44 @@ impl Controls {
 #[serde(tag = "model", content = "settings", rename_all = "snake_case")]
 pub enum DeviceSettings {
     Reflecta(reflecta::Settings),
+    ReflectaInfrared(reflecta::InfraredCapabilities),
     Epson(epson::Settings),
+}
+
+pub(super) fn infrared_profile(
+    worker: &Installed,
+) -> io::Result<Option<reflecta::InfraredCapabilities>> {
+    if worker.driver != Driver::ReflectaRps10m
+        || Version::parse(&worker.package.version).map_err(io::Error::other)?
+            < Version::new(0, 2, 0)
+    {
+        return Ok(None);
+    }
+    let bytes = super::worker_process::infrared_controls(worker.verified_executable()?)?;
+    let profile: reflecta::InfraredCapabilities =
+        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if profile != reflecta::infrared_capabilities() {
+        return Err(super::unsupported_scanner_operation());
+    }
+    Ok(Some(profile))
+}
+
+impl ScanOptions {
+    pub(super) fn validate_infrared(self, carrier: Carrier, focus: Option<u8>) -> io::Result<()> {
+        if self.infrared
+            && (carrier != Carrier::FilmStrip
+                || self.resolution_ppi != 1250
+                || self.area.is_some()
+                || self.slide_exposure_percent.is_some()
+                || focus.is_some_and(|position| position != 1))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Infrared requires a full strip frame at 1250 ppi, standard exposure and focus 1.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A record of requested settings. It is distinct from device readbacks.
@@ -85,6 +122,12 @@ pub struct Recipe {
 }
 
 const REQUEST: &str = "SilverCraft capture request: ";
+
+impl Recipe {
+    pub fn native_infrared(&self) -> bool {
+        matches!(self.device, Some(DeviceSettings::ReflectaInfrared(_)))
+    }
+}
 
 /// Read archival metadata for display only. Never apply settings from an image.
 pub fn read_tiff_request(path: &std::path::Path) -> Option<Recipe> {
@@ -142,6 +185,13 @@ impl Carrier {
 }
 
 impl ScannerSelection {
+    pub fn supports_infrared(&self) -> bool {
+        self.carrier == Carrier::FilmStrip
+            && self.firmware == "1.70"
+            && self.infrared_profile.is_some()
+            && self.supports_series()
+    }
+
     pub fn slide_exposures(&self) -> &[u8] {
         match &self.controls {
             Some(Controls::Reflecta(c)) if self.is_mounted_slide() => &c.mounted_exposure_percent,
@@ -163,6 +213,14 @@ impl ScannerSelection {
     }
 
     pub fn recipe(&self, options: ScanOptions, focus: Option<u8>) -> io::Result<Recipe> {
+        options.validate_infrared(self.carrier, focus)?;
+        if options.infrared && !self.supports_infrared() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This connection has no verified infrared strip profile. Check Settings → Drivers and reconnect.",
+            ));
+        }
+        let focus = if options.infrared { Some(1) } else { focus };
         if let Some(value) = options.slide_exposure_percent
             && !self.slide_exposures().contains(&value)
         {
@@ -195,6 +253,12 @@ impl ScannerSelection {
             super::pixel_area(area, ppi, width, height)?;
         }
         let device = match &self.controls {
+            Some(Controls::Reflecta(_)) if options.infrared => {
+                Some(DeviceSettings::ReflectaInfrared(
+                    self.infrared_profile
+                        .ok_or_else(super::unsupported_scanner_operation)?,
+                ))
+            }
             Some(Controls::Reflecta(c)) if !epson => {
                 let settings = reflecta::Settings {
                     resolution_ppi: ppi,
@@ -280,6 +344,7 @@ mod tests {
                     resolution_ppi,
                     slide_exposure_percent: exposure,
                     area: None,
+                    infrared: false,
                 },
             )
             .unwrap_err();

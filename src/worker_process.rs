@@ -9,13 +9,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Protocol 1 allows a JSON line up to 1 MiB and, only for Capture, one RGB16 gate.
+// Each capture operation bounds the packed planes independently of its JSON header.
 const HEADER_BYTES: u64 = 1 << 20;
 const CAPTURE_BYTES: u64 = 1_775 * 1_196 * 6;
 
 pub(super) fn controls(executable: &Path) -> io::Result<Vec<u8>> {
+    profile(executable, "--capture-controls")
+}
+
+pub(super) fn infrared_controls(executable: &Path) -> io::Result<Vec<u8>> {
+    profile(executable, "--infrared-controls")
+}
+
+fn profile(executable: &Path, flag: &str) -> io::Result<Vec<u8>> {
     run(
-        Command::new(executable).arg("--capture-controls"),
+        Command::new(executable).arg(flag),
         Vec::new(),
         Duration::from_secs(5),
         65536,
@@ -59,6 +67,7 @@ pub(super) fn exchange(executable: &Path, request: &Request<'_>) -> io::Result<V
     let mut input = serde_json::to_vec(request).map_err(io::Error::other)?;
     input.push(b'\n');
     let (timeout, limit) = match request.operation {
+        Operation::CaptureInfraredStrip => (240, HEADER_BYTES + 1775 * 1196 * 8),
         Operation::Capture { .. } | Operation::CaptureMounted => {
             (240, HEADER_BYTES + CAPTURE_BYTES)
         }

@@ -18,11 +18,15 @@ const USAGE: &str = "SilverCraft
                                            Place the print face down in portrait orientation
                                            at the marked corner of the glass.
                                            The field is fixed at 113.79 × 165.27 mm.
-  silvercraft scan-rps10m <new.tif> [--focus 1..30]  Scan a strip frame at 1250 ppi
+  silvercraft scan-rps10m <new.tif> [--focus 1..30] [--infrared]
+                                           Scan a strip frame at 1250 ppi. Infrared adds a
+                                           second TIFF image and requires focus 1.
   silvercraft scan-rps10m <new.tif> --mounted-slide [--ppi <ppi>] [--exposure-percent 100|125]
                                            Scan a mounted slide without strip controls
   silvercraft measure-frame <frame.tif>    Report original RGB16 levels and endpoint counts
-  silvercraft --device <location> scan-strip <folder> <prefix> <count|until-stop>
+  silvercraft --device <location> scan-strip <folder> <prefix> <count|until-stop> [--infrared]
+                                           With --infrared, each 1250 ppi frame at focus 1
+                                           must include its infrared image or the run stops.
                                            Supervise the 35 mm strip as it advances between scans.
                                            At index 0, optical scans locate the first image
                                            from the leader, using up to two extra full steps
@@ -99,6 +103,7 @@ fn reflecta_options(
     mut args: &[std::ffi::OsString],
 ) -> io::Result<(bool, Option<u8>, silvercraft::ScanOptions)> {
     let mut slide = false;
+    let mut infrared = false;
     let mut focus = None;
     let mut ppi = None;
     let mut exposure = None;
@@ -106,6 +111,10 @@ fn reflecta_options(
         args = match args {
             [flag, rest @ ..] if flag == "--mounted-slide" && !slide => {
                 slide = true;
+                rest
+            }
+            [flag, rest @ ..] if flag == "--infrared" && !infrared => {
+                infrared = true;
                 rest
             }
             [flag, value, rest @ ..] if flag == "--focus" && focus.is_none() => {
@@ -130,11 +139,12 @@ fn reflecta_options(
     }
     Ok((
         slide,
-        focus,
+        focus.or(infrared.then_some(1)),
         silvercraft::ScanOptions {
             resolution_ppi: ppi.unwrap_or(1250),
             area: None,
             slide_exposure_percent: exposure,
+            infrared,
         },
     ))
 }
@@ -167,7 +177,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         rest => (None, rest),
     };
     match command_args {
-        [command, folder, prefix, count] if command == OsStr::new("scan-strip") => {
+        [command, folder, prefix, count, options @ ..] if command == OsStr::new("scan-strip") => {
+            let infrared = match options {
+                [] => false,
+                [flag] if flag == "--infrared" => true,
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into()),
+            };
             let address = location.ok_or("Choose a scanner with --device for a strip run.")?;
             let total = if count == "until-stop" {
                 None
@@ -184,8 +199,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 folder: Path::new(folder),
                 prefix: prefix.to_str().ok_or("Choose a valid filename prefix.")?,
                 first_number: 1,
-                focus: None,
-                options: Default::default(),
+                focus: infrared.then_some(1),
+                options: silvercraft::ScanOptions {
+                    infrared,
+                    ..Default::default()
+                },
             };
             silvercraft::naming::filename(plan.prefix, plan.first_number)?;
             let control = silvercraft::series::Control::new(total);
@@ -394,5 +412,27 @@ fn main() -> std::process::ExitCode {
             eprintln!("{error}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn infrared_is_explicit_and_never_replaces_a_requested_focus() {
+        let (_, focus, options) = reflecta_options(&[]).unwrap();
+        assert!(!options.infrared);
+        assert_eq!(focus, None);
+        let (slide, focus, options) = reflecta_options(&["--infrared".into()]).unwrap();
+        assert!(!slide && options.infrared);
+        assert_eq!(focus, Some(1));
+        assert_eq!(options.resolution_ppi, 1250);
+        assert!(options.area.is_none() && options.slide_exposure_percent.is_none());
+        // The core must see conflicting values so it can reject them before USB.
+        let args = ["--focus", "2", "--infrared"].map(OsString::from);
+        assert_eq!(reflecta_options(&args).unwrap().1, Some(2));
+        assert!(reflecta_options(&["--infrared".into(), "--infrared".into()]).is_err());
     }
 }

@@ -101,6 +101,9 @@ pub enum Command {
     /// Single-shot bench experiment for an operator-confirmed mounted slide.
     #[serde(deserialize_with = "without_arguments")]
     CaptureMounted,
+    /// One RGB16 + IR16 strip capture at the measured fixed settings.
+    #[serde(deserialize_with = "without_arguments")]
+    CaptureInfraredStrip,
     /// Explicit controls are checked against the installed worker's capabilities.
     CaptureConfigured {
         mounted_slide: bool,
@@ -175,6 +178,8 @@ pub struct Capture {
     dpi: u32,
     shading: Option<Shading>,
     focus: Option<FocusVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    infrared_samples: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -207,8 +212,34 @@ impl Capture {
                     .ok_or_else(|| io::Error::other("Invalid display calibration."))
             })
             .transpose()?;
+        let frame = if let Some(count) = self.infrared_samples {
+            let profile = crate::controls::infrared_capabilities();
+            if self.dpi != profile.resolution_ppi
+                || count != self.width * self.height
+                || plane.len() != count as usize * 8
+                || !self.focus.as_ref().is_some_and(|f| {
+                    f.requested == profile.focus && f.before_scan.current == profile.focus
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "The infrared strip reply does not match the measured profile.",
+                ));
+            }
+            let (rgb, ir) = plane.split_at(count as usize * 6);
+            let samples = ir
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect();
+            RawFrame::from_le_rgb16(self.width, self.height, rgb)?.with_infrared(samples)?
+        } else {
+            RawFrame::from_le_rgb16(self.width, self.height, plane)?
+        };
         Ok(CurrentFrame {
-            frame: RawFrame::from_le_rgb16(self.width, self.height, plane)?,
+            frame,
             dpi: self.dpi,
             shading,
             focus: self.focus,
@@ -254,15 +285,25 @@ pub fn run(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
             None,
         ),
     };
+    write_reply(&mut output, reply, frame)
+}
+
+#[cfg(feature = "device")]
+fn write_reply(mut output: impl Write, reply: Reply, frame: Option<RawFrame>) -> io::Result<()> {
     serde_json::to_writer(&mut output, &reply).map_err(io::Error::other)?;
     output.write_all(b"\n")?;
     if let Some(frame) = frame {
-        for chunk in frame.samples().chunks(4096) {
-            let bytes: Vec<_> = chunk
-                .iter()
-                .flat_map(|sample| sample.to_le_bytes())
-                .collect();
-            output.write_all(&bytes)?;
+        for plane in [Some(frame.samples()), frame.infrared_samples()]
+            .into_iter()
+            .flatten()
+        {
+            for chunk in plane.chunks(4096) {
+                let bytes: Vec<_> = chunk
+                    .iter()
+                    .flat_map(|sample| sample.to_le_bytes())
+                    .collect();
+                output.write_all(&bytes)?;
+            }
         }
     }
     output.flush()
@@ -346,6 +387,9 @@ fn handle(request: Request<'_>) -> io::Result<(Reply, Option<RawFrame>)> {
             return acquisition::capture_current_frame_with_focus(scanner, focus)
                 .map(capture_reply);
         }
+        Command::CaptureInfraredStrip => {
+            return acquisition::capture_infrared_strip(scanner).map(capture_reply);
+        }
         Command::CaptureMounted => return acquisition::capture_mounted(scanner).map(capture_reply),
         Command::CaptureConfigured {
             mounted_slide,
@@ -383,6 +427,7 @@ fn capture_reply(capture: CurrentFrame) -> (Reply, Option<RawFrame>) {
         width: capture.frame.width(),
         height: capture.frame.height(),
         dpi: capture.dpi,
+        infrared_samples: capture.frame.infrared_samples().map(|ir| ir.len() as u32),
         shading: capture.shading.map(|calibration| Shading {
             targets: *calibration.targets(),
             columns: calibration.columns().to_vec(),
@@ -548,6 +593,7 @@ mod tests {
             Command::Identify,
             Command::Status,
             Command::CaptureMounted,
+            Command::CaptureInfraredStrip,
             Command::Capture { focus: None },
             Command::CaptureConfigured {
                 mounted_slide: true,
@@ -828,6 +874,7 @@ mod tests {
             (2500, 1775, 1196, true),
         ] {
             let capture = Capture {
+                infrared_samples: None,
                 dpi,
                 width,
                 height,
@@ -849,6 +896,7 @@ mod tests {
     fn mounted_5000_ppi_requires_every_calibration_column_and_sample() {
         for columns in [7100, 7101, 7102] {
             let reply = Reply::Capture(Capture {
+                infrared_samples: None,
                 dpi: 5000,
                 width: 7101,
                 height: 4784,
@@ -874,6 +922,7 @@ mod tests {
     #[test]
     fn scan_reply_requires_the_measured_geometry_and_complete_samples() {
         let capture = Capture {
+            infrared_samples: None,
             width: 1775,
             height: 1196,
             dpi: 1250,
@@ -881,5 +930,52 @@ mod tests {
             focus: None,
         };
         assert!(capture.decode(&[1, 0, 3, 0, 5, 0]).is_err());
+    }
+    #[cfg(feature = "device")]
+    #[test]
+    fn infrared_is_opt_in_and_the_rgb_header_is_unchanged() {
+        let reading = FocusStatus {
+            current: 1,
+            minimum: 1,
+            maximum: 30,
+            relative_index: 2,
+        };
+        for infrared in [false, true] {
+            let mut frame = RawFrame::new(1775, 1196, vec![0x4321; 6368700]).unwrap();
+            if infrared {
+                frame = frame.with_infrared(vec![0xabcd; 2122900]).unwrap();
+            }
+            let (reply, frame) = capture_reply(CurrentFrame {
+                frame,
+                dpi: 1250,
+                shading: None,
+                focus: Some(FocusVerification {
+                    requested: 1,
+                    before_scan: reading,
+                    after_scan: Ok(reading),
+                    release_warning: None,
+                }),
+            });
+            let header = serde_json::to_value(&reply).unwrap();
+            assert_eq!(header.get("infrared_samples").is_some(), infrared);
+            let mut bytes = Vec::new();
+            write_reply(&mut bytes, reply, frame).unwrap();
+            let (Reply::Capture(capture), plane) = decode_reply(&bytes).unwrap() else {
+                panic!()
+            };
+            assert_eq!(plane.len(), if infrared { 16983200 } else { 12737400 });
+            let data = capture.decode(plane).unwrap();
+            assert!(data.frame.samples().iter().all(|&sample| sample == 0x4321));
+            assert_eq!(data.frame.infrared_samples().is_some(), infrared);
+            if let Some(ir) = data.frame.infrared_samples() {
+                assert!(ir.iter().all(|&sample| sample == 0xabcd));
+                let (Reply::Capture(capture), plane) = decode_reply(&bytes).unwrap() else {
+                    panic!()
+                };
+                assert!(capture.decode(&plane[..plane.len() - 2]).is_err());
+            }
+        }
+        let cmd: Command = serde_json::from_str(r#"{"command":"capture_infrared_strip"}"#).unwrap();
+        assert!(matches!(cmd, Command::CaptureInfraredStrip));
     }
 }

@@ -515,6 +515,9 @@ impl Workspace {
         ui.separator();
         section(ui, "Infrared repair");
         if has_ir {
+            if self.frame.infrared_requires_alignment() {
+                ui.small("Native IR · Automatic checks alignment in 24 regions and shifts a working copy for the mask. The archive and infrared view retain the original samples.");
+            }
             let infrared = self.repair.view == View::Infrared;
             if ui
                 .selectable_label(infrared, "View infrared")
@@ -895,7 +898,7 @@ mod tests {
         ir[i] = 0x1234;
         let source = RawFrame::new(width as u32, height as u32, rgb)
             .unwrap()
-            .with_infrared(ir)
+            .with_registered_infrared(ir)
             .unwrap();
         assert!(Workspace::preview_step(&ctx, &source) > 1);
         let mut recipe = Recipe::default();

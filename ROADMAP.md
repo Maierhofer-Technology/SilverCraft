@@ -20,7 +20,7 @@ The [Intel macOS bench](docs/bench/2026-12-14.md) covers reflecta strip acquisit
 
 Epson dry-holder evidence covers [selected profiles through 2,400 ppi](docs/bench/2026-12-14-resolution.md) and a [smaller field at 3,200, 4,800 and 6,400 ppi](docs/bench/2026-12-14-recipes.md). Sample pitch alone cannot establish optical resolving power. A [300 ppi reflective test](docs/bench/2026-12-14-recipes.md#reflective-paper-photo) located a 384 × 384 patch at the requested offset in a 1,344 × 1,952 print field. Absolute scale, complete edge coverage, additional mounts and other hosts remain open under M3.
 
-The repair workspace supports manual corrections and automatic repair using an already registered infrared plane. M4 still requires independent verification of native infrared acquisition, registration and repair accuracy on both scanners.
+The [reflecta infrared trials](docs/bench/2026-12-14-infrared.md) verified native RGB16 + IR16 strip capture at 1,250 ppi. The app can store both planes in each numbered TIFF and check local registration for automatic repair. M4 still needs an observed multi-frame IR run, a shared optical target, and independent defect detection and repair evaluation. The Epson still needs a repeatable infrared selector. [IR acquisition and series](https://github.com/Maierhofer-Technology/SilverCraft/issues/18)
 
 ## Optical strip positioning and next checks
 

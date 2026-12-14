@@ -168,6 +168,22 @@ fn registered_capture(
         refresh();
         control.check()?;
         let capture = scanner.capture(recipe).map_err(failed)?;
+        // The native IR profile sets focus 1 for every acquisition. Both
+        // physical tests read 0 afterward at the same index. Keep that
+        // observation distinct from a stable manual-focus reading.
+        if recipe.native_infrared()
+            && !capture.focus.as_ref().is_some_and(|f| {
+                f.requested == 1
+                    && f.before_scan.current == 1
+                    && f.before_scan.relative_index == index
+                    && f.release_warning.is_none()
+                    && f.after_scan.as_ref().is_ok_and(|after| {
+                        after.relative_index == index && matches!(after.current, 0 | 1)
+                    })
+            })
+        {
+            return Err(Stop::Failed("Infrared scan position or focus could not be confirmed. Inspect the strip before continuing.".into()));
+        }
         let frame = &capture.frame;
         let gate = registration::assess(frame.width(), frame.height(), frame.samples());
         let action = alignment.observe(gate).map_err(|why| {
@@ -194,7 +210,8 @@ fn registered_capture(
         // Never move if the operator stopped, the source changed, or a
         // requested manual focus could not be verified on a search image.
         control.check()?;
-        if recipe.strip_focus.is_some()
+        if !recipe.native_infrared()
+            && recipe.strip_focus.is_some()
             && !capture
                 .focus
                 .as_ref()
@@ -311,7 +328,10 @@ impl Plan<'_> {
                 drop(reservation);
                 control.completed.fetch_add(1, Ordering::Relaxed);
                 progress();
-                check_focus(self.focus, report)?;
+                // Native IR checks both readings and the index before saving.
+                if !self.options.infrared {
+                    check_focus(self.focus, report)?;
+                }
                 control.check()?;
 
                 let next = if control.total == Some(control.completed()) {

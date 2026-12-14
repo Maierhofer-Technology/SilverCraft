@@ -2,6 +2,28 @@
 use serde::{Deserialize, Serialize};
 use std::io;
 
+/// One measured RGB16 + IR16 profile for a stationary loaded filmstrip.
+/// Kept separate so existing clients can still decode the RGB capabilities.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InfraredCapabilities {
+    pub resolution_ppi: u32,
+    pub bits_per_channel: u8,
+    pub focus: u8,
+    pub relative_exposure_percent: u8,
+    pub optical_registration_verified: bool,
+}
+
+pub const fn infrared_capabilities() -> InfraredCapabilities {
+    InfraredCapabilities {
+        resolution_ppi: 1250,
+        bits_per_channel: 16,
+        focus: 1,
+        relative_exposure_percent: 100,
+        optical_registration_verified: false,
+    }
+}
+
 /// Measured resolutions for a front-mounted slide at 100% relative exposure.
 pub const MOUNTED_RESOLUTIONS: &[u32] = &[1250, 2500, 5000];
 

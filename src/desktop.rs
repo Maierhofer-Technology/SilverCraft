@@ -408,6 +408,7 @@ struct Workspace {
     operation: Option<Receiver<io::Result<Operation>>>,
     series: Option<Arc<series::Control>>,
     series_setup: Option<series::Setup>,
+    capture_infrared: bool,
     texture: TextureHandle,
     histogram: Histogram,
     proof: FilmProof,
@@ -520,6 +521,7 @@ impl Workspace {
             operation: None,
             series: None,
             series_setup: None,
+            capture_infrared: false,
             frame: Arc::new(frame),
             repair: retouch::Panel::default(),
             shading: None,
@@ -912,6 +914,9 @@ impl Workspace {
                 }
                 self.reported_focus = None;
                 self.series_setup = None;
+                if !refreshed || !scanner.supports_infrared() {
+                    self.capture_infrared = false;
+                }
                 self.status = format!(
                     "Connected · {} · Firmware {} · Driver v{}",
                     scanner.model, scanner.firmware, scanner.driver_version
@@ -928,6 +933,9 @@ impl Workspace {
     }
 
     fn scan_focus_label(&self) -> String {
+        if self.capture_infrared {
+            return "Infrared · Focus 1".into();
+        }
         self.folder_settings.manual_focus.map_or_else(
             || "Profile focus 1".into(),
             |value| format!("Manual focus {value}"),
@@ -1044,6 +1052,7 @@ impl Workspace {
             .map(ScannerSelection::capture_resolutions)
             .unwrap_or(&[1250]);
         ScanOptions {
+            infrared: self.capture_infrared,
             resolution_ppi: self
                 .folder_settings
                 .resolution_ppi
@@ -1059,7 +1068,11 @@ impl Workspace {
                             .map_or(1250, ScannerSelection::standard_ppi)
                     }
                 }),
-            area: self.folder_settings.scan_area,
+            area: if self.capture_infrared {
+                None
+            } else {
+                self.folder_settings.scan_area
+            },
             slide_exposure_percent: self
                 .scanner
                 .as_ref()
@@ -1089,7 +1102,8 @@ impl Workspace {
         self.folder_settings.next_number = number.saturating_add(1);
         let focus = self.capture_focus();
         let options = self.scan_options();
-        let mut message = format!("Scanning at {} ppi…", options.resolution_ppi);
+        let channels = if options.infrared { "RGB + IR" } else { "RGB" };
+        let mut message = format!("Scanning {channels} at {} ppi…", options.resolution_ppi);
         if self.strip_scanner().is_some() {
             message.push_str(" After a restart the film gate may take over a minute to settle.");
         } else if scanner.is_mounted_slide() {
@@ -1129,6 +1143,9 @@ impl Workspace {
     }
 
     fn capture_focus(&self) -> Option<u8> {
+        if self.capture_infrared {
+            return Some(1);
+        }
         // A saved strip focus remains available when the operator reloads a strip.
         self.strip_scanner()
             .filter(|s| s.capabilities.manual_focus)
@@ -1233,6 +1250,13 @@ impl Workspace {
                         requested: None,
                     })
                 });
+            }
+            if self.capture_infrared {
+                ui.vertical(|ui| {
+                    ui.strong("Infrared · Focus 1");
+                    ui.small("Clear Include infrared to set focus.");
+                });
+                return;
             }
             ui.add_enabled_ui(focus, |ui| {
                 ui.vertical(|ui| {
@@ -1706,10 +1730,12 @@ impl Workspace {
                             .on_hover_text("Find the first image optically, check each frame and advance between verified saves")
                             .clicked()
                         {
-                            self.series_setup = Some(series::Setup::for_folder(
+                            let mut setup = series::Setup::for_folder(
                                 &self.folder_settings.filename_prefix,
                                 self.folder_settings.next_number,
-                            ));
+                            );
+                            setup.infrared = self.capture_infrared;
+                            self.series_setup = Some(setup);
                         }
                     });
                 }
@@ -1890,7 +1916,7 @@ impl Workspace {
                 ui.colored_label(ui.visuals().error_fg_color, error.to_string());
             }
         }
-        if self.scanner.is_some() {
+        if self.scanner.is_some() && !self.capture_infrared {
             self.scan_geometry_panel(ui);
         }
         self.save_folder_button(ui);

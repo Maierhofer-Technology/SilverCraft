@@ -86,8 +86,12 @@ impl Workspace {
         let mut focus = previous_focus;
         let exposures = scanner.slide_exposures();
         let resolutions = scanner.capture_resolutions();
-        let is_standard =
-            ppi == standard && exposure == 100 && focus.is_none() && options.area.is_none();
+        let is_standard = ppi == standard
+            && exposure == 100
+            && focus.is_none()
+            && options.area.is_none()
+            && !options.infrared;
+        let mut infrared = options.infrared;
         let mut reset = false;
         section(ui, "Scan recipe");
         let p = theme::palette(ui);
@@ -142,7 +146,14 @@ impl Workspace {
             } else if scanner.is_mounted_slide() && !exposures.is_empty() {
                 ui.small("Standard RGB exposure · 100%");
             }
-            if scanner.capabilities.manual_focus {
+            if scanner.supports_infrared() {
+                ui.checkbox(&mut infrared, "Include infrared");
+                if infrared {
+                    ui.small("RGB16 + IR16 in one TIFF · Full frame · Focus 1 · Exposure 100%");
+                    ui.small("Applies to this session. Previous crop and focus settings are suspended.");
+                }
+            }
+            if scanner.capabilities.manual_focus && !infrared && !options.infrared {
                 let mut manual = focus.is_some();
                 if ui.checkbox(&mut manual,"Manual focus").changed() {
                     focus = manual.then_some(self.focus_input.clamp(1,30));
@@ -157,6 +168,7 @@ impl Workspace {
             }
         });
         if reset {
+            self.capture_infrared = false;
             self.folder_settings.scan_area = None;
             self.folder_settings.resolution_ppi = None;
             if scanner.is_mounted_slide() {
@@ -176,7 +188,12 @@ impl Workspace {
             if exposure != options.slide_exposure_percent.unwrap_or(100) {
                 self.folder_settings.slide_exposure_percent = (exposure != 100).then_some(exposure);
             }
-            if scanner.capabilities.manual_focus && focus != self.folder_settings.manual_focus {
+            self.capture_infrared = infrared;
+            if scanner.capabilities.manual_focus
+                && !infrared
+                && !options.infrared
+                && focus != self.folder_settings.manual_focus
+            {
                 self.folder_settings.manual_focus = focus;
                 self.focus_input = focus.unwrap_or(1);
             }
@@ -185,6 +202,7 @@ impl Workspace {
         let new_focus = self.capture_focus();
         let recipe = scanner.recipe(next, new_focus);
         if options.slide_exposure_percent != next.slide_exposure_percent
+            || options.infrared != next.infrared
             || options.resolution_ppi != next.resolution_ppi
             || new_focus != previous_focus
         {
@@ -195,9 +213,14 @@ impl Workspace {
                 let pixels = u64::from(request.width) * u64::from(request.height);
                 ui.add_space(4.0);
                 ui.monospace(format!("{} × {} px", request.width, request.height));
+                let (channels, bytes) = if request.native_infrared() {
+                    ("RGB16 + IR16", 8.0)
+                } else {
+                    ("RGB16", 6.0)
+                };
                 ui.small(format!(
-                    "RGB16 · {:.1} MiB before crop",
-                    pixels as f64 * 6.0 / 1048576.0
+                    "{channels} · {:.1} MiB before crop",
+                    pixels as f64 * bytes / 1048576.0
                 ));
                 egui::CollapsingHeader::new("Capture details")
                     .id_salt("next-recipe")
@@ -230,7 +253,12 @@ fn details(ui: &mut Ui, recipe: &Recipe) {
     };
     ui.strong(source);
     let ppi = f64::from(recipe.resolution_ppi);
-    ui.label(format!("{} ppi · RGB16", recipe.resolution_ppi));
+    let channels = if recipe.native_infrared() {
+        "RGB16 + IR16"
+    } else {
+        "RGB16"
+    };
+    ui.label(format!("{} ppi · {channels}", recipe.resolution_ppi));
     ui.small(format!(
         "{:.2} × {:.2} mm",
         f64::from(recipe.width) * 25.4 / ppi,
@@ -246,6 +274,13 @@ fn details(ui: &mut Ui, recipe: &Recipe) {
                     settings.relative_exposure_percent
                 ));
                 ui.small("Requested relative to the standard scan. Channel response can vary.");
+            }
+            DeviceSettings::ReflectaInfrared(settings) => {
+                ui.label(format!(
+                    "Strip focus {} · Exposure {}%",
+                    settings.focus, settings.relative_exposure_percent
+                ));
+                ui.small("The archive keeps native IR samples. Automatic repair checks alignment for this frame.");
             }
             DeviceSettings::Reflecta(_) => {
                 ui.label(format!("Strip focus {}", recipe.strip_focus.unwrap_or(1)));
@@ -337,6 +372,28 @@ mod tests {
             .drop_without_applying_deltas();
             assert_eq!(selected, expected);
         }
+    }
+
+    #[test]
+    fn infrared_suspends_crop_and_focus_without_overwriting_folder_defaults() {
+        let ctx = egui::Context::default();
+        let mut tab = Workspace::new(&ctx, Preferences::default());
+        tab.folder_settings.manual_focus = Some(12);
+        tab.folder_settings.scan_area = Some(silvercraft::ScanArea {
+            x_um: 500,
+            y_um: 400,
+            width_um: 35_000,
+            height_um: 23_000,
+        });
+        tab.capture_infrared = true;
+        assert!(tab.scan_options().infrared);
+        assert!(tab.scan_options().area.is_none());
+        assert_eq!(tab.capture_focus(), Some(1));
+        assert_eq!(tab.scan_focus_label(), "Infrared · Focus 1");
+        tab.capture_infrared = false;
+        assert!(!tab.scan_options().infrared);
+        assert_eq!(tab.scan_options().area.unwrap().width_um, 35_000);
+        assert_eq!(tab.scan_focus_label(), "Manual focus 12");
     }
 
     #[test]

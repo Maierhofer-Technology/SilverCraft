@@ -32,13 +32,28 @@ pub fn list_usb_devices() -> io::Result<Vec<UsbDevice>> {
 /// A row-major, top-to-bottom RGB scan with one native-value u16 per channel.
 /// The first three samples are the upper-left pixel in red, green, blue order.
 /// Polarity and scanner-native channel values are preserved.
-/// An optional separate infrared plane uses the same dimensions and pixel grid.
+/// The optional infrared plane shares the RGB dimensions and row order.
+/// Check [Self::infrared_requires_alignment] before using pixel correspondences.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawFrame {
     width: u32,
     height: u32,
     samples: Vec<u16>,
-    infrared: Option<Vec<u16>>,
+    infrared: Option<InfraredPlane>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum InfraredPlane {
+    Native(Vec<u16>),
+    Registered(Vec<u16>),
+}
+
+impl InfraredPlane {
+    fn samples(&self) -> &[u16] {
+        match self {
+            Self::Native(samples) | Self::Registered(samples) => samples,
+        }
+    }
 }
 
 fn sample_count(width: u32, height: u32) -> io::Result<usize> {
@@ -92,16 +107,26 @@ impl RawFrame {
         })
     }
 
-    /// Attaches one native-value sample per pixel from a registered infrared plane.
-    /// The caller establishes alignment, with the upper-left sample first.
-    pub fn with_infrared(mut self, samples: Vec<u16>) -> io::Result<Self> {
-        if samples.len() != self.samples.len() / 3 {
+    /// Attach or replace native infrared samples in top-down row order.
+    /// Every call requires a fresh alignment check before pixel-wise processing.
+    pub fn with_infrared(self, samples: Vec<u16>) -> io::Result<Self> {
+        self.attach_infrared(InfraredPlane::Native(samples))
+    }
+
+    /// Attach or replace an infrared plane the caller has registered to RGB.
+    /// The caller confirms the alignment. This method checks the sample count.
+    pub fn with_registered_infrared(self, samples: Vec<u16>) -> io::Result<Self> {
+        self.attach_infrared(InfraredPlane::Registered(samples))
+    }
+
+    fn attach_infrared(mut self, plane: InfraredPlane) -> io::Result<Self> {
+        if plane.samples().len() != self.samples.len() / 3 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Infrared sample count mismatch",
             ));
         }
-        self.infrared = Some(samples);
+        self.infrared = Some(plane);
         Ok(self)
     }
 
@@ -115,8 +140,14 @@ impl RawFrame {
         &self.samples
     }
 
+    /// Return the original infrared samples in the order supplied.
     pub fn infrared_samples(&self) -> Option<&[u16]> {
-        self.infrared.as_deref()
+        self.infrared.as_ref().map(InfraredPlane::samples)
+    }
+
+    /// True only when an infrared plane is present and registration is unconfirmed.
+    pub fn infrared_requires_alignment(&self) -> bool {
+        matches!(self.infrared, Some(InfraredPlane::Native(_)))
     }
 }
 
@@ -182,17 +213,52 @@ mod tests {
         assert!(RawFrame::new(u32::MAX, u32::MAX, vec![]).is_err());
         assert!(RawFrame::from_le_rgb16(1, 1, &[1; 5]).is_err());
         assert!(RawFrame::from_le_rgb16(1, 1, &[1; 7]).is_err());
+    }
+
+    #[test]
+    fn rgb_sources_have_no_infrared_plane() {
+        for frame in [
+            RawFrame::new(1, 1, vec![0; 3]).unwrap(),
+            RawFrame::from_le_rgb16(1, 1, &[0; 6]).unwrap(),
+            replay_frame(),
+        ] {
+            assert!(frame.infrared_samples().is_none());
+            assert!(!frame.infrared_requires_alignment());
+        }
+    }
+
+    #[test]
+    fn both_infrared_modes_require_exactly_one_sample_per_pixel() {
         let frame = RawFrame::new(1, 2, vec![1; 6]).unwrap();
-        assert!(frame.infrared_samples().is_none());
-        assert!(frame.clone().with_infrared(vec![1]).is_err());
-        assert!(frame.clone().with_infrared(vec![1; 3]).is_err());
-        assert_eq!(
-            frame
-                .with_infrared(vec![1, u16::MAX])
-                .unwrap()
-                .infrared_samples(),
-            Some([1, u16::MAX].as_slice()),
-        );
+        for len in [0, 1, 3] {
+            for result in [
+                frame.clone().with_infrared(vec![1; len]),
+                frame.clone().with_registered_infrared(vec![1; len]),
+            ] {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_infrared_updates_registration_and_preserves_rgb() {
+        let rgb = [0, 1, 2, 0xabcd, 4, u16::MAX];
+        let frame = RawFrame::new(1, 2, rgb.to_vec()).unwrap();
+        let native = [1, u16::MAX];
+        let frame = frame.with_infrared(native.to_vec()).unwrap();
+        assert!(frame.infrared_requires_alignment());
+        assert_eq!(frame.infrared_samples(), Some(native.as_slice()));
+
+        let registered = [0x1234, 0];
+        let frame = frame.with_registered_infrared(registered.to_vec()).unwrap();
+        assert!(!frame.infrared_requires_alignment());
+        assert_eq!(frame.infrared_samples(), Some(registered.as_slice()));
+
+        let frame = frame.with_infrared(native.to_vec()).unwrap();
+        assert!(frame.infrared_requires_alignment());
+        assert_eq!(frame.infrared_samples(), Some(native.as_slice()));
+        assert_eq!(frame.samples(), rgb);
+        assert_eq!((frame.width(), frame.height()), (1, 2));
     }
 
     #[test]
