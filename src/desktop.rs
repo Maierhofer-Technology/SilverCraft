@@ -1666,7 +1666,10 @@ impl Workspace {
                             .on_hover_text("Find the first image optically, check each frame and advance between verified saves")
                             .clicked()
                         {
-                            self.series_setup = Some(series::Setup::default());
+                            self.series_setup = Some(series::Setup::for_folder(
+                                &self.folder_settings.filename_prefix,
+                                self.folder_settings.next_number,
+                            ));
                         }
                     });
                 }

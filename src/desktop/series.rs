@@ -3,10 +3,11 @@ pub(super) use silvercraft::series::{Control, Outcome, Stop};
 use silvercraft::series::{Plan, scan_strip};
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
 pub(super) struct Setup {
     count: u32,
     until_stopped: bool,
+    prefix: String,
+    first: u32,
 }
 
 impl Default for Setup {
@@ -14,6 +15,8 @@ impl Default for Setup {
         Self {
             count: 3,
             until_stopped: false,
+            prefix: String::new(),
+            first: 1,
         }
     }
 }
@@ -36,7 +39,29 @@ fn progress_text(saved: u32, total: Option<u32>, activity: &str) -> String {
 }
 
 impl Setup {
-    fn options(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn for_folder(prefix: &str, first: u32) -> Self {
+        Self {
+            prefix: prefix.to_owned(),
+            first,
+            ..Default::default()
+        }
+    }
+
+    fn examples(&self) -> std::io::Result<Vec<String>> {
+        let last = if self.until_stopped {
+            self.first.saturating_add(2)
+        } else {
+            self.first.checked_add(self.count - 1).ok_or_else(|| {
+                std::io::Error::other("Choose a lower first number or fewer frames.")
+            })?
+        };
+        (self.first..=last)
+            .take(3)
+            .map(|n| silvercraft::naming::filename(&self.prefix, n))
+            .collect()
+    }
+
+    fn options(&mut self, ui: &mut egui::Ui) -> bool {
         ui.spacing_mut().item_spacing.y = 7.0;
         ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.until_stopped, false, "Frame count");
@@ -53,6 +78,30 @@ impl Setup {
             ui.label("Only saved frames count. The film stays on the last requested frame.");
         }
         ui.separator();
+        ui.strong("File names");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Prefix");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.prefix)
+                    .desired_width((ui.available_width() - 172.0).max(130.0)),
+            );
+            ui.label("First number");
+            ui.add(egui::DragValue::new(&mut self.first).range(0..=u32::MAX));
+        });
+        let names = self.examples();
+        match &names {
+            Ok(names) => {
+                ui.small("Examples · One RGB16 TIFF per frame. Occupied numbers are skipped.");
+                for name in names {
+                    ui.add(egui::Label::new(egui::RichText::new(name).monospace()).truncate())
+                        .on_hover_text(name);
+                }
+            }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+            }
+        }
+        ui.separator();
         ui.strong("Optical positioning");
         ui.label("SilverCraft finds the first full frame in preview scans. The transport index cannot confirm alignment. An unclear leading edge stops the series.");
         ui.label("If the series starts at index 0, SilverCraft can advance up to 2 extra frames. Each advance requires a preview showing blank leader.");
@@ -61,6 +110,7 @@ impl Setup {
             egui::RichText::new("Watch the film throughout the scan. Stop series lets the current operation finish. SilverCraft sends no eject command.")
                 .color(theme::palette(ui).muted),
         );
+        names.is_ok()
     }
 }
 
@@ -93,7 +143,7 @@ impl Workspace {
     }
 
     pub(super) fn show_series_setup(&mut self, ctx: &egui::Context) {
-        let Some(mut setup) = self.series_setup else {
+        let Some(mut setup) = self.series_setup.take() else {
             return;
         };
         let mut start = false;
@@ -114,28 +164,30 @@ impl Workspace {
                         .color(p.accent),
                 );
                 ui.separator();
-                egui::ScrollArea::vertical()
+                let valid = egui::ScrollArea::vertical()
                     .id_salt("series-options")
                     .auto_shrink([false, true])
-                    .max_height((size.y - 162.0).clamp(72.0, 330.0))
-                    .show(ui, |ui| setup.options(ui));
+                    .max_height((size.y - 162.0).clamp(72.0, 540.0))
+                    .show(ui, |ui| setup.options(ui))
+                    .inner;
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let button =
                         egui::Button::new(egui::RichText::new("Start series").color(p.surface))
                             .fill(p.accent)
                             .min_size(egui::vec2(96.0, 28.0));
-                    start = ui.add_enabled(self.can_start_series(), button).clicked();
+                    start = ui
+                        .add_enabled(valid && self.can_start_series(), button)
+                        .clicked();
                     cancel = ui.button("Cancel").clicked();
                 });
             });
-        self.series_setup = if start || cancel || response.should_close() {
-            None
-        } else {
-            Some(setup)
-        };
         if start {
+            self.folder_settings.filename_prefix = setup.prefix;
+            self.folder_settings.next_number = setup.first;
             self.start_series(ctx, (!setup.until_stopped).then_some(setup.count));
+        } else if !cancel && !response.should_close() {
+            self.series_setup = Some(setup);
         }
     }
 }
@@ -143,6 +195,22 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_uses_folder_naming_and_guards_the_number_range() {
+        let mut setup = Setup::for_folder("Verona -", 999);
+        setup.count = 2;
+        assert_eq!(
+            setup.examples().unwrap(),
+            ["Verona - 999.tiff", "Verona - 1000.tiff"]
+        );
+        setup.first = u32::MAX;
+        assert!(setup.examples().is_err());
+        setup.until_stopped = true;
+        assert_eq!(setup.examples().unwrap().len(), 1);
+        setup.prefix = "../invalid".into();
+        assert!(setup.examples().is_err());
+    }
 
     #[test]
     fn setup_defaults_to_a_count_and_progress_handles_unknown_lengths() {
