@@ -13,6 +13,12 @@ use silvercraft::{
 };
 use std::{fmt::Write as _, fs, path::Path};
 
+// Each case installs and immediately launches a new executable. A concurrent
+// fork in the same test process can briefly hold another case's writable file
+// descriptor before exec, causing ETXTBSY on Linux. Serialize only these four
+// fixtures. Keep every worker request and the no-replay assertions unchanged.
+static WORKER_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const WIDTH: usize = 1775;
 const HEIGHT: usize = 1196;
 const PIXELS: usize = WIDTH * HEIGHT;
@@ -168,6 +174,7 @@ fn assert_archive(path: &Path, rgb: &[u16], ir: &[u16]) {
 
 #[test]
 fn requested_infrared_must_be_complete_before_save_or_advance() {
+    let _fixture = WORKER_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let folder = root.join("synthetic");
@@ -200,6 +207,7 @@ fn requested_infrared_must_be_complete_before_save_or_advance() {
 
 #[test]
 fn two_infrared_frames_require_a_verified_first_archive_before_the_only_advance() {
+    let _fixture = WORKER_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     let (rgb, ir) = synthetic_frame();
     let mut second_rgb = rgb.clone();
     second_rgb[PIXELS] ^= 1;
@@ -258,6 +266,7 @@ fn two_infrared_frames_require_a_verified_first_archive_before_the_only_advance(
 
 #[test]
 fn unknown_ir_controls_preserve_rgb_but_never_downgrade_an_ir_request() {
+    let _fixture = WORKER_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     for profile in [b"".as_slice(), br#"{"future":true}"#] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -276,6 +285,7 @@ fn unknown_ir_controls_preserve_rgb_but_never_downgrade_an_ir_request() {
 
 #[test]
 fn stop_during_registration_prevents_the_first_capture() {
+    let _fixture = WORKER_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let scanner = synthetic_scanner(root, "synthetic:10");
