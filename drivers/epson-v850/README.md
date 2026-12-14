@@ -4,7 +4,7 @@ This Rust backend discovers candidates for the Epson Perfection V800, V850 Pro, 
 
 ## Install with SilverCraft
 
-Open **Settings → Drivers** in SilverCraft, install or update the Epson package and reconnect the scanner. Version 0.2.0 is the first stable worker with native RGB16 acquisition. The 0.1.x packages provide offline planning only. [Driver releases](https://github.com/Maierhofer-Technology/epson-v850/releases) contain protocol 1 workers for Intel and ARM on macOS, Windows, and Linux, plus `SHA256SUMS`. Hardware testing covered one GT-X980 with firmware 1.11 on Intel macOS.
+Open **Settings → Drivers** in SilverCraft, install or update the Epson package and reconnect the scanner. Version 0.2.1 is the first stable worker with native RGB16 acquisition. The 0.1.x packages provide offline planning only. [Driver releases](https://github.com/Maierhofer-Technology/epson-v850/releases) contain protocol 1 workers for Intel and ARM on macOS, Windows, and Linux, plus `SHA256SUMS`. Hardware testing covered one GT-X980 with firmware 1.11 on Intel macOS.
 
 Select **Film holder** to capture the standard area or a high-resolution center crop. Select **Paper photo** for a 300 ppi print on the glass. Check the [field sizes and resolution choices](#verified-capture-controls) before starting. Native infrared capture remains unverified.
 
@@ -36,7 +36,7 @@ Standard output starts with one newline-terminated JSON reply. An identity reply
 
 ### Verified capture controls
 
-In 0.2.0, `--capture-controls` reports package defaults, selectable fields and measured profiles, including device pixel coordinates and rows per transfer block. The source and resolution determine the physical crop. All fields use interleaved RGB with 16 bits per channel. Unsupported combinations and unknown settings are rejected before USB access.
+In 0.2.1, `--capture-controls` reports package defaults, selectable fields and measured profiles, including device pixel coordinates and rows per transfer block. The source and resolution determine the physical crop. All fields use interleaved RGB with 16 bits per channel. Unsupported combinations and unknown settings are rejected before USB access.
 
 | Field | Physical size | Available resolutions |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ In 0.2.0, `--capture-controls` reports package defaults, selectable fields and m
 
 **The center crop excludes the outer part of the standard field.** It does not locate a frame or change position with the film. On the 300 ppi preview it starts at (201, 365) and measures 432 × 288 pixels. A host can show this area with `CENTER_35MM_ON_300PPI`.
 
-The host resolves the capture rectangle with `settings.profile()?.geometry` and the field label with `settings.profile()?.field.label()`. The `resolutions_ppi` and `profiles` arrays always refer to the dry holder. The glass field has separate `reflective_resolutions_ppi` and `reflective_profiles` arrays. Compare worker reports with `controls::capabilities()` for 0.2.0 and 0.2.0-dev.4. The earlier holder-only development builds use `controls::holder_capabilities()` for dev.3 or `controls::legacy_capabilities()` for dev.2.
+The host resolves the capture rectangle with `settings.profile()?.geometry` and the field label with `settings.profile()?.field.label()`. The `resolutions_ppi` and `profiles` arrays always refer to the dry holder. The glass field has separate `reflective_resolutions_ppi` and `reflective_profiles` arrays. Compare worker reports with `controls::capabilities()` for 0.2.1 and 0.2.0-dev.4. The earlier holder-only development builds use `controls::holder_capabilities()` for dev.3 or `controls::legacy_capabilities()` for dev.2.
 
 ```json
 {"protocol":1,"location":"test:1","operation":{"command":"capture_configured","settings":{"resolution_ppi":300,"source":"dry_holder","channels":"interleaved_rgb","bits_per_channel":16}}}

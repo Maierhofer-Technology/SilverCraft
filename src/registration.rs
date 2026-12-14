@@ -238,7 +238,7 @@ mod tests {
         let mut pixels = [26_000, 11_000, 6_000].repeat(WIDTH * HEIGHT);
         for y in 0..HEIGHT {
             let row = &mut pixels[y * WIDTH * 3..(y + 1) * WIDTH * 3];
-            for px in row[start * 3..end * 3].chunks_exact_mut(3) {
+            for px in row[start * 3..end * 3].as_chunks_mut::<3>().0 {
                 px.copy_from_slice(&[8000 + (y % 100) as u16 * 100, 3000, 2100]);
             }
         }
@@ -249,8 +249,8 @@ mod tests {
     }
 
     fn set_columns(pixels: &mut [u16], start: usize, end: usize, color: [u16; 3]) {
-        for row in pixels.chunks_exact_mut(WIDTH * 3) {
-            for px in row[start * 3..end * 3].chunks_exact_mut(3) {
+        for row in pixels.as_chunks_mut::<{ WIDTH * 3 }>().0 {
+            for px in row[start * 3..end * 3].as_chunks_mut::<3>().0 {
                 px.copy_from_slice(&color);
             }
         }
@@ -268,7 +268,7 @@ mod tests {
         set_columns(&mut pixels, WIDTH / 2, WIDTH, [22000, 12900, 8100]);
         assert_eq!(detect(&pixels), Gate::Uncertain);
         // A periodic change is invisible to comparisons eight columns apart.
-        for (i, pixel) in pixels.chunks_exact_mut(3).enumerate() {
+        for (i, pixel) in pixels.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             pixel.copy_from_slice(if (i % WIDTH) % 8 < 4 {
                 &[25500, 10500, 6000]
             } else {

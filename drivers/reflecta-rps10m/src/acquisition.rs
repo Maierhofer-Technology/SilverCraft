@@ -837,7 +837,14 @@ mod tests {
         let frame = decode_color_rows(&data.image, WIDTH, HEIGHT).unwrap();
         assert_eq!((frame.width(), frame.height()), (1775, 1196));
         assert_eq!(frame.samples().len(), 6_368_700);
-        assert!(frame.samples().chunks_exact(3).all(|pixel| pixel == rgb));
+        assert!(
+            frame
+                .samples()
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|&pixel| pixel == rgb)
+        );
         assert!(usb.statuses.is_empty());
         assert!(usb.chunks.is_empty());
         let opcodes = usb.commands.iter().map(|cmd| cmd[0]).collect::<Vec<_>>();
@@ -1381,8 +1388,10 @@ mod tests {
             assert!(
                 frame
                     .samples()
-                    .chunks_exact(3)
-                    .all(|pixel| pixel == [0x0123, 0x4567, 0x89ab])
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|&pixel| pixel == [0x0123, 0x4567, 0x89ab])
             );
             assert_eq!(usb.commands[13][0], 0x15);
             assert_eq!(usb.commands[13][8..10], ppi.to_le_bytes());

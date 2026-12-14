@@ -4,7 +4,7 @@ This Rust backend detects USB family candidates for the reflecta RPS 10M and Pac
 
 ## Install with SilverCraft
 
-In SilverCraft 0.1.2 or later, open **Scanner drivers…** and select **reflecta RPS 10M** to install or update the worker. [Driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) contain workers for Intel and ARM on macOS, Windows, and Linux, plus a `SHA256SUMS` file. The driver version is independent of the app version. See the [0.1.1 release notes](docs/releases/v0.1.1.md) for the new controls and their limits. Older clients can continue to use their existing protocol 1 commands.
+In SilverCraft 0.1.2 or later, open **Scanner drivers…** and select **reflecta RPS 10M** to install or update the worker. [Driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) contain workers for Intel and ARM on macOS, Windows, and Linux, plus a `SHA256SUMS` file. The driver version is independent of the app version. See the [0.1.2 release notes](docs/releases/v0.1.2.md) for the new controls and their limits. Older clients can continue to use their existing protocol 1 commands.
 
 ## Build from source
 
@@ -58,7 +58,7 @@ The native five-byte probe reached the bulk read and observed completion status 
 
 ## Capture controls
 
-Run `silvercraft-reflecta-rps10m --capture-controls` to print the worker's JSON capabilities without accessing USB. Worker 0.1.1 provides the following combinations. Each preserves RGB16 samples.
+Run `silvercraft-reflecta-rps10m --capture-controls` to print the worker's JSON capabilities without accessing USB. Worker 0.1.2 provides the following combinations. Each preserves RGB16 samples.
 
 | Carrier | Resolution | Dimensions | Relative RGB exposure | Focus |
 | --- | ---: | --- | --- | --- |

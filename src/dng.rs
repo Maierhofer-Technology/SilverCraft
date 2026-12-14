@@ -30,7 +30,7 @@ const COLOR_MATRIX_1: Tag = Tag::Unknown(50_721);
 const AS_SHOT_NEUTRAL: Tag = Tag::Unknown(50_728);
 const CALIBRATION_ILLUMINANT_1: Tag = Tag::Unknown(50_778);
 const ACTIVE_AREA: Tag = Tag::Unknown(50_829);
-const DESCRIPTION: &str = "SilverCraft Linear DNG. It contains unchanged RGB16 transmission samples. Color rendering uses an uncalibrated linear sRGB fallback.";
+const DESCRIPTION: &str = "SilverCraft Linear DNG. It contains unchanged RGB16 samples. Color rendering uses an uncalibrated linear sRGB fallback.";
 
 #[derive(Debug, Serialize)]
 pub struct ExportReport {

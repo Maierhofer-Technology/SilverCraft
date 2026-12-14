@@ -675,7 +675,7 @@ checksum = "773fa9c96dd0dbef887e39d0ed6177f141cce4d68e6041df77570aa3702dfa13"
 
 [[package]]
 name = "epson-v850"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "scanner-interface",
  "serde",
@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "reflecta-rps10m"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "scanner-interface",
  "serde",

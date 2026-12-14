@@ -111,7 +111,9 @@ impl CaptureProfile {
         let mut data = [0; 64];
         let ppi = self.settings.resolution_ppi;
         for (target, value) in data[..24]
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip([ppi, ppi, x, y, width, height])
         {
             target.copy_from_slice(&value.to_le_bytes());
@@ -190,7 +192,7 @@ impl CaptureProfile {
     fn header(&self) -> [u8; 14] {
         let mut header = [0; 14];
         header[..2].copy_from_slice(&[2, 0x12]);
-        for (field, n) in header[2..].chunks_exact_mut(4).zip([
+        for (field, n) in header[2..].as_chunks_mut::<4>().0.iter_mut().zip([
             self.block_bytes(),
             self.blocks(),
             self.final_bytes(),
@@ -821,7 +823,9 @@ mod tests {
             );
             let mut expected = RGB_300_PARAMETERS;
             for (chunk, value) in expected[..24]
-                .chunks_exact_mut(4)
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
                 .zip([ppi, ppi, x, y, w, h])
             {
                 chunk.copy_from_slice(&value.to_le_bytes());

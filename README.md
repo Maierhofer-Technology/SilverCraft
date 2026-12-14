@@ -6,7 +6,7 @@ SilverCraft is an open-source scanner app for macOS, Windows, and Linux. Scan ne
 
 Use **Transmission** to inspect the negative. The optional positive proof is a quick framing preview. For negative inversion, color correction, and development, export a linear RGB DNG to LightCraft or a dedicated negative converter.
 
-[Download the latest release](https://github.com/Maierhofer-Technology/SilverCraft/releases/latest) · [Report an issue](https://github.com/Maierhofer-Technology/SilverCraft/issues/new/choose) · [Join the discussion](https://github.com/Maierhofer-Technology/SilverCraft/discussions) · [Support on Ko-fi](https://ko-fi.com/maierhofertechnology)
+[Download the latest release](https://github.com/Maierhofer-Technology/SilverCraft/releases/latest) · [Supported drivers](#supported-clean-room-scanner-drivers) · [Report an issue](https://github.com/Maierhofer-Technology/SilverCraft/issues/new/choose) · [Join the discussion](https://github.com/Maierhofer-Technology/SilverCraft/discussions) · [Support on Ko-fi](https://ko-fi.com/maierhofertechnology)
 
 ![SilverCraft 0.2.1 Capture workspace showing a Kodak Gold 200 negative from the reflecta RPS 10M in Transmission view](docs/media/rps10m-transmission.jpg)
 
@@ -24,7 +24,18 @@ Use **Transmission** to inspect the negative. The optional positive proof is a q
 
 Verify packages with the release's `SHA256SUMS`. SilverCraft checks for a newer stable app release at startup when enabled in Settings. Use **Updates** in the top bar to check manually. On macOS, the app verifies the new bundle, replaces a writable installed copy, and relaunches. Windows and Linux use their verified platform installers.
 
-## Scanner compatibility
+## Supported clean-room scanner drivers
+
+SilverCraft uses independently implemented Rust drivers. Each has its own source repository, issue tracker and package releases. These are the models with verified capture profiles.
+
+| Scanner | Driver repository | Packages |
+| --- | --- | --- |
+| reflecta RPS 10M | [reflecta-rps10m](https://github.com/Maierhofer-Technology/reflecta-rps10m) | [Releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) |
+| Epson Perfection V850 Pro | [epson-v850](https://github.com/Maierhofer-Technology/epson-v850) | [Releases](https://github.com/Maierhofer-Technology/epson-v850/releases) |
+
+See the [clean-room research process](docs/research.md) and [tested capture profiles](#capture-profiles-tested-on-intel-macos) for the evidence and limits of each implementation.
+
+### Scanner compatibility
 
 SilverCraft installs without scanner drivers. You can list USB devices, open TIFFs and work on repairs before installing anything else. Install one SilverCraft package per model on the computer connected to the scanners.
 
@@ -65,6 +76,8 @@ On the Epson, choose **Capture → Scan source → Paper photo**. This option re
 3. Use **Preview scan** to check the edges before saving. To return to film, remove the mat, reinstall the holder and select **Film holder**.
 
 ### Scan a strip
+
+In **Scan series…**, edit **Prefix** and **First number** and check up to three example names. **Start series** applies the changes to the current session. Each saved frame gets one RGB16 TIFF. Existing files, repair sidecars and reserved names are skipped. Preview scans consume no file numbers. Native infrared acquisition is still pending.
 
 Supervise the reflecta and keep the film path clear. For a 35 mm color negative strip starting at index 0, **Scan series…** uses optical scans to locate the first image. It can advance up to two extra full frames across the leader and make fine adjustments totaling up to 240 motor steps per image. The series stops for inspection if alignment or transport is uncertain.
 
