@@ -1,13 +1,47 @@
 [package]
 name = "reflecta-rps10m"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
 description = "Native USB discovery and acquisition for the reflecta RPS 10M scanner family"
 
+[features]
+default = ["device"]
+device = ["dep:nusb"]
+
+[[bin]]
+name = "silvercraft-reflecta-rps10m"
+path = "src/bin/silvercraft-reflecta-rps10m.rs"
+required-features = ["device"]
+
+[[example]]
+name = "decode-inquiry"
+path = "examples/decode-inquiry.rs"
+required-features = ["device"]
+
+[[example]]
+name = "descriptors"
+path = "examples/descriptors.rs"
+required-features = ["device"]
+
+[[example]]
+name = "discover"
+path = "examples/discover.rs"
+required-features = ["device"]
+
+[[example]]
+name = "identify-prefix"
+path = "examples/identify-prefix/main.rs"
+required-features = ["device"]
+
+[[example]]
+name = "probe-header"
+path = "examples/probe-header/main.rs"
+required-features = ["device"]
+
 [dependencies]
-nusb = "0.2"
+nusb = { version = "0.2", optional = true }
 scanner-interface = { version = "0.1.0", path = "../scanner-interface" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

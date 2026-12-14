@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Maierhofer-Technology/SilverCraft
-          ref: a6bbb326d942e1ebe8dac0c05e1ed35df1f029d6 # SilverCraft v0.1.1
+          ref: 2bdc67bddb183ddad46715761dfd1b0b97037013 # SilverCraft scanner-interface snapshot
           sparse-checkout: drivers/scanner-interface
           path: silvercraft
           persist-credentials: false
@@ -45,6 +45,8 @@ jobs:
           rustup toolchain install "1.99.1-$NATIVE_TARGET" --profile minimal --component clippy
           export RUSTUP_TOOLCHAIN="1.99.1-$NATIVE_TARGET"
           cd reflecta-rps10m
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo test --locked --no-default-features --all-targets
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets
           cargo build --locked --release --bin silvercraft-reflecta-rps10m
@@ -58,6 +60,7 @@ jobs:
           version=$("$worker" --version)
           protocol=$("$worker" --protocol)
           test "$protocol" = 1
+          "$worker" --capture-controls
           mkdir package
           cp "$worker" "package/silvercraft-reflecta-rps10m-v$version-p$protocol-$NATIVE_TARGET$suffix"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -148,9 +151,9 @@ jobs:
           matching=$(gh api --paginate --slurp "$repo/releases?per_page=100" |
             jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)]')
           if [[ "$(jq length <<< "$matching")" == 0 ]]; then
-            notes=$(printf '%s\n\n%s\n' \
-              'Protocol 1 worker for the reflecta RPS 10M. In SilverCraft 0.1.2 or newer, open Scanner Drivers to install or update it. SHA256SUMS contains the checksums for all six downloads.' \
-              "$marker")
+            notes_file="docs/releases/$tag.md"
+            test -s "$notes_file"
+            notes=$(printf '%s\n\n%s\n' "$(cat "$notes_file")" "$marker")
             matching=$(gh api --method POST "$repo/releases" --jq '[.]' \
               -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="reflecta RPS 10M $tag" \
               -F draft=true -f body="$notes")

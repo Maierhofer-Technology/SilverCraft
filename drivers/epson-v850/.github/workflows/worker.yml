@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Maierhofer-Technology/SilverCraft
-          ref: 2ceee59b2336afe92abfc2b777230be2632783c7 # SilverCraft v0.1.2
+          ref: 2bdc67bddb183ddad46715761dfd1b0b97037013 # SilverCraft scanner-interface 0.1.0
           sparse-checkout: drivers/scanner-interface
           path: silvercraft
           persist-credentials: false
@@ -47,6 +47,8 @@ jobs:
           cd epson-v850
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo test --locked --no-default-features --all-targets
           cargo build --locked --release --bin silvercraft-epson-v850
           suffix=''
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
@@ -60,6 +62,8 @@ jobs:
           test "$protocol" = 1
           capabilities=$("$worker" --capabilities)
           [[ "$capabilities" == *'"offline_planning":true'* && "$capabilities" == *'"capture_verified":false'* ]]
+          controls=$("$worker" --capture-controls)
+          [[ "$controls" == *'"field":"center_35mm"'* && "$controls" == *'"reflective_resolutions_ppi":[300]'* ]]
           plan=$("$worker" --plan fluid-mount negative 29100 38500 60000 66000 2400 rgb-ir16)
           [[ "$plan" == *'"width":5670'* && "$plan" == *'"capture_verified":false'* ]]
           mkdir package
@@ -152,8 +156,11 @@ jobs:
           matching=$(gh api --paginate --slurp "$repo/releases?per_page=100" |
             jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)]')
           if [[ "$(jq length <<< "$matching")" == 0 ]]; then
-            notes=$(printf '%s\n\n%s\n' \
-              'Protocol 1 offline planning worker for the Epson Perfection V850 Pro. Native scanner capture and infrared acquisition remain unverified. SHA256SUMS contains the checksums for all six downloads.' \
+            notes=$(printf '%s\n\n' \
+              'This protocol 1 worker adds native RGB16 acquisition for the Epson Perfection V850 Pro. Update SilverCraft to a version with Epson capture controls, install the Epson package in **Settings → Drivers**, then reconnect the scanner.' \
+              'The standard dry-holder area is available at 150, 300, 600, 1,200 and 2,400 ppi. The 3,200, 4,800 and 6,400 ppi profiles capture only the center 36.58 × 24.38 mm. Check the preview before scanning.' \
+              'For paper photos, remove the holder, fit the white document mat and place the print face down in portrait orientation at the marked corner. The 300 ppi field covers 113.79 × 165.27 mm.' \
+              'Physical tests covered one GT-X980 with firmware 1.11 on Intel macOS. Other systems have automated build and software tests only. Native infrared capture remains unverified. SHA256SUMS covers all six downloads.' \
               "$marker")
             matching=$(gh api --method POST "$repo/releases" --jq '[.]' \
               -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="Epson Perfection V850 Pro $tag" \

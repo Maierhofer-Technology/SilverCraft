@@ -7,9 +7,39 @@ use nusb::{
     descriptors::{ConfigurationDescriptor, DeviceDescriptor, TransferType},
     transfer::{Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Recipient},
 };
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+const HIGH_RES_TOTAL: Duration = Duration::from_secs(300);
+pub(crate) const HIGH_RES_CONTROL: Duration = Duration::from_secs(15);
+pub(crate) const HIGH_RES_COMPLETION: Duration = Duration::from_secs(16);
+const HIGH_RES_BULK: Duration = Duration::from_secs(30);
+
+fn bounded_timeout(
+    deadline: Option<Instant>,
+    normal: Duration,
+    extended: Duration,
+) -> io::Result<Duration> {
+    let Some(end) = deadline else {
+        return Ok(normal);
+    };
+    let allowed = extended.min(end.saturating_duration_since(Instant::now()));
+    if allowed < Duration::from_millis(1) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "The five-minute scan USB deadline expired.",
+        ));
+    }
+    Ok(allowed)
+}
 
 pub(crate) trait Transport {
+    fn begin_high_resolution_scan(&mut self) {}
+    fn high_resolution_active(&self) -> bool {
+        false
+    }
     fn write_register(&mut self, request: u8, register: u16, data: &[u8]) -> io::Result<()>;
     fn read_status(&mut self, timeout: Duration) -> io::Result<u8>;
     fn read_bulk(&mut self, length: usize) -> io::Result<Vec<u8>>;
@@ -173,6 +203,7 @@ fn matches_scan_identity(identified: &VendorPrefix<'_>) -> bool {
 pub(crate) struct Session {
     interface: Interface,
     bulk_in: Endpoint<Bulk, In>,
+    scan_deadline: Option<Instant>,
 }
 
 impl Session {
@@ -183,6 +214,13 @@ impl Session {
 }
 
 impl Transport for Session {
+    fn begin_high_resolution_scan(&mut self) {
+        self.scan_deadline
+            .get_or_insert_with(|| Instant::now() + HIGH_RES_TOTAL);
+    }
+    fn high_resolution_active(&self) -> bool {
+        self.scan_deadline.is_some()
+    }
     fn write_register(&mut self, request: u8, register: u16, data: &[u8]) -> io::Result<()> {
         self.interface
             .control_out(
@@ -194,7 +232,7 @@ impl Transport for Session {
                     index: 0,
                     data,
                 },
-                TIMEOUT,
+                bounded_timeout(self.scan_deadline, TIMEOUT, HIGH_RES_CONTROL)?,
             )
             .wait()
             .map_err(|e| {
@@ -216,7 +254,7 @@ impl Transport for Session {
                     index: 0,
                     length: 1,
                 },
-                timeout,
+                bounded_timeout(self.scan_deadline, timeout, timeout.min(HIGH_RES_CONTROL))?,
             )
             .wait()
             .map_err(|e| io::Error::other(format!("Status read failed: {e}")))?;
@@ -237,7 +275,10 @@ impl Transport for Session {
             Duration::from_secs(5)
         };
         self.bulk_in
-            .transfer_blocking(buffer, timeout)
+            .transfer_blocking(
+                buffer,
+                bounded_timeout(self.scan_deadline, timeout, HIGH_RES_BULK)?,
+            )
             .into_result()
             .map(|b| b.into_vec())
             .map_err(|e| io::Error::other(format!("Bulk read of {length} bytes failed: {e}")))
@@ -256,23 +297,7 @@ fn bulk_capacity(logical: usize, packet_size: usize) -> io::Result<usize> {
     Ok(logical.next_multiple_of(packet_size))
 }
 
-/// A location from discovery consists of an opaque host bus ID and a decimal USB address.
-pub fn validate_usb_location(location: &str) -> io::Result<()> {
-    let valid = location.rsplit_once(':').is_some_and(|(bus, address)| {
-        !bus.is_empty()
-            && !address.is_empty()
-            && address.bytes().all(|b| b.is_ascii_digit())
-            && address.parse::<u8>().is_ok()
-    });
-    if valid {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Use a USB location from list-devices (bus:address).",
-        ))
-    }
-}
+pub use crate::protocol::transport::validate_usb_location;
 
 fn select_device<T>(
     devices: impl Iterator<Item = (String, T)>,
@@ -338,12 +363,42 @@ fn open_scanner(location: Option<&str>) -> io::Result<Session> {
     let bulk_in = interface
         .endpoint::<Bulk, In>(0x81)
         .map_err(io::Error::other)?;
-    Ok(Session { interface, bulk_in })
+    Ok(Session {
+        interface,
+        bulk_in,
+        scan_deadline: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_resolution_limits_preserve_normal_timeout_and_reject_expired_deadlines() {
+        assert_eq!(
+            bounded_timeout(None, TIMEOUT, HIGH_RES_CONTROL).unwrap(),
+            TIMEOUT
+        );
+        let full = Some(Instant::now() + HIGH_RES_TOTAL);
+        assert_eq!(
+            bounded_timeout(full, TIMEOUT, HIGH_RES_CONTROL).unwrap(),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            bounded_timeout(full, TIMEOUT, HIGH_RES_BULK).unwrap(),
+            Duration::from_secs(30)
+        );
+        let short = Some(Instant::now() + Duration::from_secs(2));
+        assert!(bounded_timeout(short, TIMEOUT, HIGH_RES_BULK).unwrap() <= Duration::from_secs(2));
+        let elapsed = Some(Instant::now());
+        assert_eq!(
+            bounded_timeout(elapsed, TIMEOUT, HIGH_RES_CONTROL)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
 
     #[test]
     fn selection_is_exact_and_never_falls_back_to_another_scanner() {
@@ -364,20 +419,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn location_validation_preserves_opaque_host_bus_ids() {
-        for location in ["001:7", "controller:port:42", "USBROOT(0):1"] {
-            assert!(validate_usb_location(location).is_ok(), "{location}");
-        }
-        for location in ["", "USB bridge", ":3", "bus:", "bus:-1", "bus:256"] {
-            assert_eq!(
-                validate_usb_location(location).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput,
-                "{location}"
-            );
-        }
     }
 
     #[test]

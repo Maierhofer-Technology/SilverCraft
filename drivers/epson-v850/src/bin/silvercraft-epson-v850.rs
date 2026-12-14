@@ -1,10 +1,10 @@
 use epson_v850::{
-    BedRect, FilmMount, FilmPolarity, ScanChannels, ScanPlan, ScanRequest, ScanSource,
-    WORKER_PROTOCOL,
+    BedRect, FilmMount, FilmPolarity, HOLDER_RESOLUTIONS, REFLECTIVE_RESOLUTIONS, ScanChannels,
+    ScanPlan, ScanRequest, ScanSource, WORKER_PROTOCOL, controls, worker,
 };
 use std::{io, process::ExitCode};
 
-const USAGE: &str = "Usage: silvercraft-epson-v850 [--version | --protocol | --capabilities | --plan SOURCE POLARITY X_UM Y_UM WIDTH_UM HEIGHT_UM PPI CHANNELS]\nSOURCE: reflective, 35mm-strip, 35mm-slide, 120, 4x5, film-guide, fluid-mount\nPOLARITY: positive, negative (use positive for reflective)\nCHANNELS: rgb16, rgb-ir16";
+const USAGE: &str = "Usage: silvercraft-epson-v850 [--version | --protocol | --capabilities | --capture-controls | --plan SOURCE POLARITY X_UM Y_UM WIDTH_UM HEIGHT_UM PPI CHANNELS]\nSOURCE: reflective, 35mm-strip, 35mm-slide, 120, 4x5, film-guide, fluid-mount\nPOLARITY: positive, negative (use positive for reflective)\nCHANNELS: rgb16, rgb-ir16\nWith no arguments, read one protocol 1 JSON request from stdin.";
 
 fn describe_plan(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [source, polarity, x, y, width, height, ppi, channels] = args else {
@@ -63,8 +63,7 @@ fn describe_plan(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let Some((command, parameters)) = args.split_first() else {
-        println!("{USAGE}");
-        return Ok(());
+        return worker::run(io::stdin().lock(), io::stdout().lock()).map_err(Into::into);
     };
     if command == "--plan" {
         return describe_plan(parameters);
@@ -75,8 +74,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match command.as_str() {
         "--version" => println!("{}", env!("CARGO_PKG_VERSION")),
         "--protocol" => println!("{WORKER_PROTOCOL}"),
+        "--capture-controls" => println!("{}", serde_json::to_string(&controls::capabilities())?),
         "--capabilities" => println!(
-            r#"{{"driver":"epson-v850","offline_planning":true,"capture_verified":false,"infrared_verified":false}}"#
+            r#"{{"driver":"epson-v850","offline_planning":true,"capture_verified":false,"infrared_verified":false,"holder_rgb16_ppi":{},"reflective_rgb16_ppi":{}}}"#,
+            serde_json::to_string(HOLDER_RESOLUTIONS)?,
+            serde_json::to_string(REFLECTIVE_RESOLUTIONS)?
         ),
         "--help" => println!("{USAGE}"),
         _ => return Err(io::Error::other(USAGE).into()),

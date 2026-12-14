@@ -10,10 +10,24 @@ const USAGE: &str = "SilverCraft
   silvercraft view <frame.tif>…             Open RGB16 TIFFs in the scan workspace
   silvercraft project <folder>             Inspect a SilverCraft project folder
   silvercraft install-rps-driver          Install or update the reflecta RPS 10M driver
-  silvercraft install-epson-driver        Install or update the Epson V850 planning driver
-  silvercraft scan-epson-v850 <new.tif> [--ppi 150|300]
-                                           Scan the verified Epson film-holder crop
-  silvercraft scan-rps10m <new.tif> [--focus 1..30]  Scan the current film gate at 1250 ppi
+  silvercraft install-epson-driver        Install or update the Epson V850 capture driver
+  silvercraft scan-epson-v850 <new.tif> [--ppi 150|300|600|1200|2400|3200|4800|6400]
+                                           Scan the Epson holder (center crop at 3200 ppi and above)
+  silvercraft scan-epson-print <new.tif>   Scan a print at 300 ppi as a verified RGB16 TIFF
+                                           Remove the film holder and fit the white document mat.
+                                           Place the print face down in portrait orientation
+                                           at the marked corner of the glass.
+                                           The field is fixed at 113.79 × 165.27 mm.
+  silvercraft scan-rps10m <new.tif> [--focus 1..30]  Scan a strip frame at 1250 ppi
+  silvercraft scan-rps10m <new.tif> --mounted-slide [--ppi <ppi>] [--exposure-percent 100|125]
+                                           Scan a mounted slide without strip controls
+  silvercraft measure-frame <frame.tif>    Report original RGB16 levels and endpoint counts
+  silvercraft --device <location> scan-strip <folder> <prefix> <count|until-stop>
+                                           Supervise the 35 mm strip as it advances between scans.
+                                           At index 0, optical scans locate the first image
+                                           from the leader, using up to two extra full steps
+                                           and limited fine adjustments. Unclear alignment
+                                           stops the run. The film can leave the rollers.
   silvercraft move-rps10m <next|previous>  Request one relative film-frame step
   silvercraft focus-rps10m [1..30]         Read or set manual focus
   silvercraft nudge-rps10m <next|previous> [steps]   Adjust film registration
@@ -26,6 +40,12 @@ const USAGE: &str = "SilverCraft
                                            Save and verify an externally supplied packed RGB16LE plane
   silvercraft export-rgbi16le <width> <height> <rgb.raw> <ir.raw> <new.tif>
                                            Archive aligned RGB16LE and Gray16LE infrared planes
+  silvercraft pair-infrared <rgb.tiff> <ir.tiff> <new.tiff>
+                                           Pair RGB16 with registered Gray8 or Gray16 infrared
+                                           Repeat the RGB path to confirm its second image as IR
+  silvercraft export-repaired <source.tiff> <new.tiff> [--auto-ir <1..100>]
+                                           Export saved edits to a derived RGB16 TIFF
+                                           --auto-ir uses only the registered infrared plane
   silvercraft export-dng <archive.tiff> <new.dng>
                                            Export the archive's RGB samples as a linear DNG
   silvercraft mcp --output-dir <folder>    Start the native stdio MCP server";
@@ -75,6 +95,50 @@ fn usb_location(value: &OsStr) -> io::Result<&str> {
     Ok(location)
 }
 
+fn reflecta_options(
+    mut args: &[std::ffi::OsString],
+) -> io::Result<(bool, Option<u8>, silvercraft::ScanOptions)> {
+    let mut slide = false;
+    let mut focus = None;
+    let mut ppi = None;
+    let mut exposure = None;
+    while !args.is_empty() {
+        args = match args {
+            [flag, rest @ ..] if flag == "--mounted-slide" && !slide => {
+                slide = true;
+                rest
+            }
+            [flag, value, rest @ ..] if flag == "--focus" && focus.is_none() => {
+                focus = Some(number(value, 30)?);
+                rest
+            }
+            [flag, value, rest @ ..] if flag == "--ppi" && ppi.is_none() => {
+                ppi = Some(dimension(value)?);
+                rest
+            }
+            [flag, value, rest @ ..] if flag == "--exposure-percent" && exposure.is_none() => {
+                exposure = Some(number(value, u8::MAX)?);
+                rest
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Missing, repeated or unknown reflecta option.",
+                ));
+            }
+        };
+    }
+    Ok((
+        slide,
+        focus,
+        silvercraft::ScanOptions {
+            resolution_ppi: ppi.unwrap_or(1250),
+            area: None,
+            slide_exposure_percent: exposure,
+        },
+    ))
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let (location, command_args) = match args.as_slice() {
@@ -83,7 +147,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 rest.first().and_then(|a| a.to_str()),
                 Some(
                     "scan-rps10m"
+                        | "scan-strip"
                         | "scan-epson-v850"
+                        | "scan-epson-print"
                         | "move-rps10m"
                         | "focus-rps10m"
                         | "nudge-rps10m"
@@ -101,6 +167,52 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         rest => (None, rest),
     };
     match command_args {
+        [command, folder, prefix, count] if command == OsStr::new("scan-strip") => {
+            let address = location.ok_or("Choose a scanner with --device for a strip run.")?;
+            let total = if count == "until-stop" {
+                None
+            } else {
+                Some(
+                    count
+                        .to_str()
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .filter(|n| *n > 0)
+                        .ok_or("Choose a positive frame count or until-stop.")?,
+                )
+            };
+            let plan = silvercraft::series::Plan {
+                folder: Path::new(folder),
+                prefix: prefix.to_str().ok_or("Choose a valid filename prefix.")?,
+                first_number: 1,
+                focus: None,
+                options: Default::default(),
+            };
+            silvercraft::naming::filename(plan.prefix, plan.first_number)?;
+            let control = silvercraft::series::Control::new(total);
+            let scanner = silvercraft::inspect_scanner(address)?;
+            let outcome = silvercraft::series::scan_strip(&scanner, plan, &control, || {
+                let activity = control.activity();
+                if activity.is_empty() {
+                    eprintln!("Verified {} frame(s).", control.completed());
+                } else {
+                    eprintln!("{activity}");
+                }
+            })?;
+            println!(
+                "{}",
+                serde_json::json!({"completed":control.completed(), "outcome":outcome})
+            );
+            if outcome.stop.is_some() {
+                return Err("Series stopped. Inspect the film position before continuing.".into());
+            }
+        }
+        [command, path] if command == OsStr::new("measure-frame") => {
+            let frame = silvercraft::open_rgb16_tiff(Path::new(path))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::measurements::measure(&frame))?
+            );
+        }
         [command, location] if command == OsStr::new("inspect-scanner") => {
             println!(
                 "{}",
@@ -122,6 +234,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [command, paths @ ..] if command == OsStr::new("view") && !paths.is_empty() => {
             desktop::launch(paths.iter().map(PathBuf::from).collect(), None)?
         }
+        [command, path] if command == OsStr::new("scan-epson-print") => println!(
+            "{}",
+            serde_json::to_string_pretty(&silvercraft::scan_epson_print_at(
+                location,
+                Path::new(path)
+            )?)?
+        ),
         [command, path] if command == OsStr::new("scan-epson-v850") => println!(
             "{}",
             serde_json::to_string_pretty(&silvercraft::scan_epson_v850_at(
@@ -142,32 +261,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?)?
             )
         }
-        [command, path] if command == OsStr::new("scan-rps10m") => println!(
-            "{}",
-            serde_json::to_string_pretty(&silvercraft::scan_rps_at(
-                location,
-                Path::new(path),
-                None
-            )?)?
-        ),
+        [command, path, options @ ..] if command == OsStr::new("scan-rps10m") => {
+            let (mounted, focus, settings) = reflecta_options(options)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::scan_reflecta(
+                    location,
+                    Path::new(path),
+                    mounted,
+                    focus,
+                    settings
+                )?)?
+            );
+        }
         [command, step] if command == OsStr::new("move-rps10m") => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&silvercraft::move_rps_at(
                     location,
                     direction(step)?
-                )?)?
-            );
-        }
-        [command, path, flag, position]
-            if command == OsStr::new("scan-rps10m") && flag == OsStr::new("--focus") =>
-        {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&silvercraft::scan_rps_at(
-                    location,
-                    Path::new(path),
-                    Some(number(position, 30)?)
                 )?)?
             );
         }
@@ -236,6 +348,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Path::new(output)
                 )?)?
             )
+        }
+        [command, rgb, infrared, output] if command == OsStr::new("pair-infrared") => {
+            let report = silvercraft::repair_io::pair_infrared(
+                Path::new(rgb),
+                Path::new(infrared),
+                Path::new(output),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        [command, input, output, options @ ..] if command == OsStr::new("export-repaired") => {
+            let (source, output) = (Path::new(input), Path::new(output));
+            let report = match options {
+                [] => silvercraft::repair_io::export_repaired(source, output)?,
+                [flag, sensitivity] if flag == OsStr::new("--auto-ir") => {
+                    silvercraft::repair_io::export_auto(source, output, number(sensitivity, 100)?)?
+                }
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into()),
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         [command, input, output] if command == OsStr::new("export-dng") => {
             println!(

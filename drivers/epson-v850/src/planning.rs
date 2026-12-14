@@ -46,7 +46,8 @@ pub struct BedRect {
 }
 
 /// Crop on the requested output grid, covering the whole physical rectangle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PixelRect {
     pub x: u32,
     pub y: u32,
@@ -103,7 +104,7 @@ impl fmt::Display for CaptureAvailability {
         formatter.write_str(match self {
             Self::NativeTransportUnverified => "Epson V850 native capture is not verified for this draft.",
             Self::NativeTransportAndInfraredUnverified => {
-                "Epson V850 native capture and the registered infrared sample layout are not verified."
+                "Native capture for this plan and registered infrared acquisition remain unverified."
             }
         })
     }

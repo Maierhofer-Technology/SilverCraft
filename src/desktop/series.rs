@@ -1,351 +1,205 @@
-use super::naming::CapturePath;
-use std::{
-    io,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
-    thread,
-    time::{Duration, Instant},
-};
+use super::{Workspace, egui, theme};
+pub(super) use silvercraft::series::{Control, Outcome, Stop};
+use silvercraft::series::{Plan, scan_strip};
+use std::sync::Arc;
 
-pub(super) const MIN_FRAMES: u8 = 2;
-pub(super) const MAX_FRAMES: u8 = 40;
-const STATUS_WAIT: Duration = Duration::from_secs(8);
-const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
-// Packaged reflecta worker protocol 1 returns the observed post-capture status as text.
-const REFLECTA_POST_CAPTURE_STATUS: &str = "Command 0xdd returned status 0x08, expected 0x01";
-
-pub(super) struct Plan {
-    frames: Vec<(CapturePath, u32)>,
+#[derive(Clone, Copy)]
+pub(super) struct Setup {
+    count: u32,
+    until_stopped: bool,
 }
 
-pub(super) struct Control {
-    pub total: u8,
-    completed: AtomicU8,
-    stop: AtomicBool,
-}
-
-#[derive(Debug)]
-pub(super) enum Stop {
-    Cancelled,
-    Failed(String),
-}
-
-#[derive(Debug, Default)]
-pub(super) struct Outcome {
-    pub last_saved: Option<(PathBuf, u32)>,
-    pub stop: Option<Stop>,
-}
-
-impl Control {
-    pub fn new(total: u8) -> Self {
+impl Default for Setup {
+    fn default() -> Self {
         Self {
-            total,
-            completed: AtomicU8::new(0),
-            stop: AtomicBool::new(false),
+            count: 3,
+            until_stopped: false,
         }
-    }
-
-    pub fn completed(&self) -> u8 {
-        self.completed.load(Ordering::Relaxed)
-    }
-
-    pub fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-
-    pub fn request_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
-impl Plan {
-    pub fn reserve(folder: &Path, prefix: &str, first_number: u32, count: u8) -> io::Result<Self> {
-        if !(MIN_FRAMES..=MAX_FRAMES).contains(&count) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Choose between {MIN_FRAMES} and {MAX_FRAMES} frames."),
-            ));
-        }
-        let mut frames = Vec::with_capacity(usize::from(count));
-        let mut next = first_number;
-        for index in 0..count {
-            let (path, number) = CapturePath::reserve(folder, prefix, next)?;
-            frames.push((path, number));
-            if index + 1 < count {
-                next = number
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("No sequence number remains."))?;
-            }
-        }
-        Ok(Self { frames })
-    }
+pub(super) fn progress(control: &Control) -> String {
+    progress_text(control.completed(), control.total, &control.activity())
+}
 
-    /// A capture can return a stop reason after successfully saving its frame.
-    pub fn run(
-        self,
-        control: &Control,
-        mut capture: impl FnMut(&Path) -> io::Result<Option<String>>,
-        mut read_status: impl FnMut() -> io::Result<()>,
-        mut advance: impl FnMut() -> io::Result<()>,
-        mut report_progress: impl FnMut(),
-    ) -> Outcome {
-        let mut outcome = Outcome::default();
-        let count = self.frames.len();
-        for (index, (reservation, number)) in self.frames.into_iter().enumerate() {
-            if control.stop_requested() {
-                outcome.stop = Some(Stop::Cancelled);
-                break;
-            }
-            let warning = match capture(&reservation.0) {
-                Ok(warning) => warning,
-                Err(error) => {
-                    outcome.stop = Some(Stop::Failed(format!("Capture failed. {error}")));
-                    break;
-                }
+fn progress_text(saved: u32, total: Option<u32>, activity: &str) -> String {
+    let count = match total {
+        Some(1) => format!("{saved} of 1 frame saved"),
+        Some(total) => format!("{saved} of {total} frames saved"),
+        None if saved == 1 => "1 frame saved".into(),
+        None => format!("{saved} frames saved"),
+    };
+    match activity.trim() {
+        "" => count,
+        phase => format!("{phase} · {count}"),
+    }
+}
+
+impl Setup {
+    fn options(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 7.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut self.until_stopped, false, "Frame count");
+            ui.add_enabled(
+                !self.until_stopped,
+                egui::DragValue::new(&mut self.count).range(1..=u32::MAX),
+            );
+            ui.add_space(6.0);
+            ui.radio_value(&mut self.until_stopped, true, "Until stopped");
+        });
+        if self.until_stopped {
+            ui.label("Choose Stop series before the film leaves the rollers. The scanner cannot reliably detect the end of the strip.");
+        } else {
+            ui.label("Only saved frames count. The film stays on the last requested frame.");
+        }
+        ui.separator();
+        ui.strong("Optical positioning");
+        ui.label("SilverCraft finds the first full frame in preview scans. The transport index cannot confirm alignment. An unclear leading edge stops the series.");
+        ui.label("If the series starts at index 0, SilverCraft can advance up to 2 extra frames. Each advance requires a preview showing blank leader.");
+        ui.label("SilverCraft can adjust each frame forward up to 4 times, with a total limit of 240 fine steps per frame. It checks the image after each move.");
+        ui.label(
+            egui::RichText::new("Watch the film throughout the scan. Stop series lets the current operation finish. SilverCraft sends no eject command.")
+                .color(theme::palette(ui).muted),
+        );
+    }
+}
+
+impl Workspace {
+    fn start_series(&mut self, ctx: &egui::Context, count: Option<u32>) {
+        if !self.can_start_series() {
+            return;
+        }
+        let (Some(scanner), Some(folder)) = (self.scanner.clone(), self.folder.clone()) else {
+            return;
+        };
+        let prefix = self.folder_settings.filename_prefix.clone();
+        let first_number = self.folder_settings.next_number;
+        let focus = self.capture_focus();
+        let options = self.scan_options();
+        let control = Arc::new(Control::new(count));
+        self.series = Some(Arc::clone(&control));
+        let progress = ctx.clone();
+        self.start_operation(ctx, "Scanning 35 mm color negatives…", move || {
+            let plan = Plan {
+                folder: &folder,
+                prefix: &prefix,
+                first_number,
+                focus,
+                options,
             };
-            outcome.last_saved = Some((reservation.0.clone(), number));
-            control.completed.fetch_add(1, Ordering::Relaxed);
-            report_progress();
-            if let Some(warning) = warning {
-                outcome.stop = Some(Stop::Failed(warning));
-                break;
-            }
-            if index + 1 == count {
-                break;
-            }
-            if let Err(stop) =
-                wait_for_status(control, STATUS_WAIT, STATUS_POLL_INTERVAL, &mut read_status)
-            {
-                outcome.stop = Some(stop);
-                break;
-            }
-            if control.stop_requested() {
-                outcome.stop = Some(Stop::Cancelled);
-                break;
-            }
-            if let Err(error) = advance() {
-                outcome.stop = Some(Stop::Failed(format!(
-                    "Film advance failed. Inspect the film position before continuing. {error}"
-                )));
-                break;
-            }
-        }
-        outcome
+            scan_strip(&scanner, plan, &control, || progress.request_repaint())
+                .map(super::Operation::SeriesFinished)
+        });
     }
-}
 
-fn wait_for_status(
-    control: &Control,
-    limit: Duration,
-    interval: Duration,
-    mut read_status: impl FnMut() -> io::Result<()>,
-) -> Result<(), Stop> {
-    let deadline = Instant::now() + limit;
-    loop {
-        if control.stop_requested() {
-            return Err(Stop::Cancelled);
+    pub(super) fn show_series_setup(&mut self, ctx: &egui::Context) {
+        let Some(mut setup) = self.series_setup else {
+            return;
+        };
+        let mut start = false;
+        let mut cancel = false;
+        let size = ctx.content_rect().size();
+        let frame = egui::Frame::window(&ctx.global_style())
+            .corner_radius(10)
+            .inner_margin(16);
+        let response = egui::Modal::new(egui::Id::new("capture-series"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width((size.x - 56.0).clamp(270.0, 448.0));
+                let p = theme::palette(ui);
+                ui.heading("Scan film series");
+                ui.label(
+                    egui::RichText::new("Full-frame 35 mm color negatives")
+                        .strong()
+                        .color(p.accent),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("series-options")
+                    .auto_shrink([false, true])
+                    .max_height((size.y - 162.0).clamp(72.0, 330.0))
+                    .show(ui, |ui| setup.options(ui));
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let button =
+                        egui::Button::new(egui::RichText::new("Start series").color(p.surface))
+                            .fill(p.accent)
+                            .min_size(egui::vec2(96.0, 28.0));
+                    start = ui.add_enabled(self.can_start_series(), button).clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        self.series_setup = if start || cancel || response.should_close() {
+            None
+        } else {
+            Some(setup)
+        };
+        if start {
+            self.start_series(ctx, (!setup.until_stopped).then_some(setup.count));
         }
-        let result = read_status();
-        if control.stop_requested() {
-            return Err(Stop::Cancelled);
-        }
-        let Err(error) = result else { return Ok(()) };
-        if error.to_string() != REFLECTA_POST_CAPTURE_STATUS {
-            return Err(Stop::Failed(format!("Could not read film status. {error}")));
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining <= interval {
-            return Err(Stop::Failed(format!(
-                "The scanner did not report film status in time. {error}"
-            )));
-        }
-        thread::sleep(interval);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        cell::{Cell, RefCell},
-        fs,
-    };
 
     #[test]
-    fn captures_before_each_advance_and_leaves_existing_files_intact() {
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("strip - 002.tiff");
-        fs::write(&existing, b"existing").unwrap();
-        let plan = Plan::reserve(dir.path(), "strip", 1, 3).unwrap();
-        let control = Control::new(3);
-        let events = RefCell::new(Vec::new());
-        let outcome = plan.run(
-            &control,
-            |path| {
-                events
-                    .borrow_mut()
-                    .push(path.file_name().unwrap().to_string_lossy().into_owned());
-                fs::write(path, b"saved")?;
-                Ok(None)
-            },
-            || Ok(()),
-            || {
-                events.borrow_mut().push("advance".to_owned());
-                Ok(())
-            },
-            || {},
-        );
+    fn setup_defaults_to_a_count_and_progress_handles_unknown_lengths() {
+        let setup = Setup::default();
+        assert!(!setup.until_stopped);
+        assert!(setup.count > 0);
+        assert_eq!(progress(&Control::new(None)), "0 frames saved");
+        assert_eq!(progress(&Control::new(Some(48))), "0 of 48 frames saved");
+    }
 
+    #[test]
+    fn optical_activity_is_separate_from_saved_frame_count() {
         assert_eq!(
-            events.into_inner(),
-            [
-                "strip - 001.tiff",
-                "advance",
-                "strip - 003.tiff",
-                "advance",
-                "strip - 004.tiff"
-            ]
+            progress_text(0, Some(3), "Finding frame edge"),
+            "Finding frame edge · 0 of 3 frames saved"
         );
-        assert_eq!(control.completed(), 3);
-        assert_eq!(outcome.last_saved.unwrap().1, 4);
-        assert!(outcome.stop.is_none());
-        assert_eq!(fs::read(existing).unwrap(), b"existing");
+        assert_eq!(
+            progress_text(1, None, "Checking alignment"),
+            "Checking alignment · 1 frame saved"
+        );
+        assert_eq!(progress_text(1, Some(1), ""), "1 of 1 frame saved");
     }
 
     #[test]
-    fn cancellation_and_failed_advance_leave_completed_files() {
-        for cancel in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let plan = Plan::reserve(dir.path(), "strip", 1, 3).unwrap();
-            let control = Control::new(3);
-            let outcome = plan.run(
-                &control,
-                |path| {
-                    fs::write(path, b"saved")?;
-                    if cancel {
-                        control.request_stop();
-                    }
-                    Ok(None)
-                },
-                || Ok(()),
-                || {
-                    assert!(!cancel, "a cancelled series moved the film");
-                    Err(io::Error::other("unexpected transport index"))
-                },
-                || {},
-            );
-
-            assert_eq!(control.completed(), 1);
-            assert_eq!(fs::read(outcome.last_saved.unwrap().0).unwrap(), b"saved");
-            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-            if cancel {
-                assert!(matches!(outcome.stop, Some(Stop::Cancelled)));
-            } else {
-                assert!(matches!(outcome.stop, Some(Stop::Failed(_))));
-            }
-        }
-    }
-
-    #[test]
-    fn busy_status_is_rechecked_before_one_advance() {
-        let dir = tempfile::tempdir().unwrap();
-        let plan = Plan::reserve(dir.path(), "strip", 1, 2).unwrap();
-        let control = Control::new(2);
-        let reads = Cell::new(0);
-        let advances = Cell::new(0);
-        let outcome = plan.run(
-            &control,
-            |path| {
-                fs::write(path, b"saved")?;
-                Ok(None)
-            },
-            || {
-                reads.set(reads.get() + 1);
-                if reads.get() == 1 {
-                    return Err(io::Error::other(REFLECTA_POST_CAPTURE_STATUS));
+    fn series_dialog_keeps_the_footer_in_view_in_both_themes() {
+        for appearance in [egui::Theme::Light, egui::Theme::Dark] {
+            for scale in [1.0, 2.0] {
+                let ctx = egui::Context::default();
+                theme::install(&ctx);
+                ctx.set_theme(appearance);
+                let mut tab = Workspace::new(&ctx, Default::default());
+                tab.series_setup = Some(Setup {
+                    until_stopped: true,
+                    ..Setup::default()
+                });
+                let screen =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(780.0, 530.0) / scale);
+                for _ in 0..3 {
+                    ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |_| {
+                            tab.show_series_setup(&ctx);
+                        },
+                    )
+                    .drop_without_applying_deltas();
                 }
-                Ok(())
-            },
-            || {
-                assert_eq!(reads.get(), 2);
-                advances.set(advances.get() + 1);
-                Ok(())
-            },
-            || {},
-        );
-
-        assert_eq!(reads.get(), 2);
-        assert_eq!(advances.get(), 1);
-        assert_eq!(control.completed(), 2);
-        assert!(outcome.stop.is_none());
-    }
-
-    #[test]
-    fn cancellation_during_status_read_stops_before_advance() {
-        let dir = tempfile::tempdir().unwrap();
-        let plan = Plan::reserve(dir.path(), "strip", 1, 2).unwrap();
-        let control = Control::new(2);
-        let outcome = plan.run(
-            &control,
-            |path| {
-                fs::write(path, b"saved")?;
-                Ok(None)
-            },
-            || {
-                control.request_stop();
-                Ok(())
-            },
-            || panic!("a cancelled series moved the film"),
-            || {},
-        );
-
-        assert_eq!(control.completed(), 1);
-        assert!(matches!(outcome.stop, Some(Stop::Cancelled)));
-        assert_eq!(fs::read(outcome.last_saved.unwrap().0).unwrap(), b"saved");
-    }
-
-    #[test]
-    fn status_timeout_and_unexpected_failure_report_the_driver_diagnostic() {
-        let control = Control::new(2);
-        let interval = Duration::from_secs(1);
-        for (error, message) in [
-            (
-                REFLECTA_POST_CAPTURE_STATUS,
-                "The scanner did not report film status in time.",
-            ),
-            ("Scanner disconnected.", "Could not read film status."),
-        ] {
-            let result = wait_for_status(&control, Duration::ZERO, interval, || {
-                Err(io::Error::other(error))
-            });
-            assert!(
-                matches!(result, Err(Stop::Failed(text)) if text == format!("{message} {error}"))
-            );
-        }
-    }
-
-    #[test]
-    fn a_capture_error_or_saved_frame_warning_prevents_film_advance() {
-        for saved in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let plan = Plan::reserve(dir.path(), "strip", 1, 2).unwrap();
-            let control = Control::new(2);
-            let outcome = plan.run(
-                &control,
-                |path| {
-                    if saved {
-                        fs::write(path, b"saved")?;
-                        return Ok(Some("Post-scan focus could not be verified.".into()));
-                    }
-                    Err(io::Error::other("capture failed"))
-                },
-                || panic!("a failed capture polled for transport readiness"),
-                || panic!("a failed capture moved the film"),
-                || {},
-            );
-            assert_eq!(control.completed(), u8::from(saved));
-            assert_eq!(outcome.last_saved.is_some(), saved);
-            assert!(matches!(outcome.stop, Some(Stop::Failed(_))));
+                let rect = ctx
+                    .memory(|m| m.area_rect(egui::Id::new("capture-series")))
+                    .unwrap();
+                assert!(
+                    screen.contains_rect(rect),
+                    "{screen:?} must contain {rect:?}"
+                );
+            }
         }
     }
 }

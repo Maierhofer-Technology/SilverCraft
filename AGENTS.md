@@ -2,6 +2,10 @@
 
 SilverCraft preserves film scanner samples for later development. Start with the first open milestone in ROADMAP.md and the matching GitHub issue. Keep one user-visible outcome per pull request. The maintainer can discuss work in German. Write repository content, tools, filenames, interface text, GitHub issues, commits, and release material in US English.
 
+## Branch names
+
+Use tool-neutral names that describe the work, such as `feature/mounted-slides` or `fix/strip-startup`. Omit tool, assistant, and vendor branding from all branch names, including prefixes and automatically generated names.
+
 ## Private photographs and scans
 
 - Never commit, push, or upload private photographs or scans to any repository, including private repositories. This includes negatives, slides, raw files, crops, previews, screenshots displaying the images, and files that embed them.

@@ -18,6 +18,8 @@ pub(super) struct FolderSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution_ppi: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub slide_exposure_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scan_area: Option<silvercraft::ScanArea>,
 }
 
@@ -30,6 +32,7 @@ impl Default for FolderSettings {
             manual_focus: None,
             fine_position_steps: 1,
             resolution_ppi: None,
+            slide_exposure_percent: None,
             scan_area: None,
         }
     }
@@ -67,6 +70,19 @@ impl FolderSettings {
             ));
         }
         super::naming::filename(&self.filename_prefix, self.next_number)?;
+        if self
+            .slide_exposure_percent
+            .is_some_and(|p| !matches!(p, 100 | 125))
+            || (self.slide_exposure_percent == Some(125)
+                && self.resolution_ppi.is_some_and(|ppi| {
+                    ppi != 1250 && silvercraft::recipes::SLIDE_RESOLUTIONS.contains(&ppi)
+                }))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Mounted slide exposure must be 100 or 125 percent.",
+            ));
+        }
         if self.fine_position_steps == 0
             || self
                 .manual_focus
@@ -94,12 +110,21 @@ mod tests {
             next_number: 14,
             manual_focus: Some(15),
             fine_position_steps: 8,
+            slide_exposure_percent: Some(125),
             ..FolderSettings::default()
         };
         settings.save(folder.path()).unwrap();
         assert_eq!(
             FolderSettings::read(folder.path()).unwrap(),
             Some(settings.clone())
+        );
+        assert!(
+            FolderSettings {
+                slide_exposure_percent: Some(110),
+                ..settings.clone()
+            }
+            .save(folder.path())
+            .is_err()
         );
         let invalid = FolderSettings {
             manual_focus: Some(31),

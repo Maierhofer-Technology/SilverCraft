@@ -4,3 +4,5 @@ dist/
 *.cany/
 local-observations/
 local-captures/
+*.tif.repair.json
+*.tiff.repair.json

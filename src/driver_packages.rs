@@ -6,6 +6,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    env,
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -39,7 +40,15 @@ impl Driver {
         }
     }
 
-    fn id(self) -> &'static str {
+    /// Earlier Epson packages could only prepare offline scan plans.
+    pub fn supports_capture(self, package: &Package) -> bool {
+        Version::parse(&package.version).is_ok_and(|v| match self {
+            Self::EpsonV850 => (v.major, v.minor) >= (0, 2),
+            Self::ReflectaRps10m => (v.major, v.minor, v.patch) >= (0, 1, 0),
+        })
+    }
+
+    pub fn id(self) -> &'static str {
         match self {
             Self::ReflectaRps10m => "reflecta-rps10m",
             Self::EpsonV850 => "epson-v850",
@@ -117,7 +126,42 @@ struct GitHubAsset {
     state: String,
 }
 
+pub fn data_folder() -> io::Result<PathBuf> {
+    let absolute = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    #[cfg(target_os = "macos")]
+    let base = absolute("HOME").map(|home| home.join("Library/Application Support"));
+    #[cfg(target_os = "windows")]
+    let base = absolute("APPDATA");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let base =
+        absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|home| home.join(".config")));
+    base.map(|path| path.join("Maierhofer-Technology/SilverCraft"))
+        .ok_or_else(|| io::Error::other("Cannot locate the user configuration directory."))
+}
+
 impl Store {
+    pub fn for_user(driver: Driver) -> io::Result<Self> {
+        data_folder().map(|directory| Self::for_driver(&directory, driver))
+    }
+
+    pub fn capture_driver(&self) -> io::Result<Installed> {
+        self.installed()?
+            .filter(|entry| self.driver.supports_capture(&entry.package))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "Install the {} capture driver in Settings → Drivers before connecting.",
+                        self.driver.model()
+                    ),
+                )
+            })
+    }
+
     pub fn for_driver(folder: &Path, driver: Driver) -> Self {
         Self {
             folder: folder.join("drivers").join(driver.id()),
@@ -142,11 +186,10 @@ impl Store {
     }
 
     pub fn check(&self) -> io::Result<Option<Available>> {
-        Ok(newest(
-            self.driver,
-            releases(&self.driver.repo())?,
-            platform()?,
-        ))
+        Ok(
+            newest(self.driver, releases(&self.driver.repo())?, platform()?)
+                .filter(|entry| self.driver.supports_capture(&entry.package)),
+        )
     }
 
     /// Downloads a worker to an immutable version path. Activation is an atomic pointer update.
@@ -157,15 +200,37 @@ impl Store {
             ));
         }
         fs::create_dir_all(&self.folder)?;
-        let worker = self.worker_path(&available.package)?;
-        let mut staging = tempfile::NamedTempFile::new_in(&self.folder)?;
+        let staging = tempfile::NamedTempFile::new_in(&self.folder)?;
         download(&available.url, available.package.size, staging.path())?;
-        verify_file(
-            staging.path(),
-            available.package.size,
-            &available.package.sha256,
-            LIMIT,
-        )?;
+        self.activate(staging, available.package)
+    }
+
+    /// Install a locally built worker with a separately supplied expected hash.
+    /// This is used by the developer installer and never runs during app startup.
+    pub fn install_local(&self, source: &Path, package: Package) -> io::Result<Installed> {
+        if !self.driver.supports_capture(&package) {
+            return Err(io::Error::other("This package does not support capture."));
+        }
+        let expected = format!("silvercraft-{}{}", self.driver.id(), extension());
+        if source.file_name().and_then(|s| s.to_str()) != Some(&expected) {
+            return Err(io::Error::other(
+                "The file name does not match the scanner model.",
+            ));
+        }
+        verify_file(source, package.size, &package.sha256, LIMIT)?;
+        fs::create_dir_all(&self.folder)?;
+        let mut staging = tempfile::NamedTempFile::new_in(&self.folder)?;
+        io::copy(&mut File::open(source)?.take(LIMIT + 1), &mut staging)?;
+        self.activate(staging, package)
+    }
+
+    fn activate(
+        &self,
+        mut staging: tempfile::NamedTempFile,
+        package: Package,
+    ) -> io::Result<Installed> {
+        let worker = self.worker_path(&package)?;
+        verify_file(staging.path(), package.size, &package.sha256, LIMIT)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -173,14 +238,7 @@ impl Store {
         }
         staging.as_file_mut().sync_all()?;
         if worker.exists() {
-            if verify_file(
-                &worker,
-                available.package.size,
-                &available.package.sha256,
-                LIMIT,
-            )
-            .is_err()
-            {
+            if verify_file(&worker, package.size, &package.sha256, LIMIT).is_err() {
                 staging.persist(&worker).map_err(|error| error.error)?;
             }
         } else {
@@ -189,7 +247,7 @@ impl Store {
                 .map_err(|error| error.error)?;
         }
         let installed = Installed {
-            package: available.package,
+            package,
             driver: self.driver,
             executable: worker,
         };
@@ -221,6 +279,13 @@ impl Store {
 }
 
 impl Installed {
+    pub(crate) fn supports_mounted_slide(&self) -> bool {
+        self.driver == Driver::ReflectaRps10m
+            && Version::parse(&self.package.version).is_ok_and(|version| {
+                version >= Version::parse("0.1.1-dev.3").expect("known driver version")
+            })
+    }
+
     pub fn verified_executable(&self) -> io::Result<&Path> {
         verify_file(
             &self.executable,
@@ -577,6 +642,62 @@ fn request_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slide_capture_needs_a_worker_that_recognizes_both_occupied_states() {
+        let mut installed = Installed {
+            driver: Driver::ReflectaRps10m,
+            executable: PathBuf::new(),
+            package: Package {
+                version: String::new(),
+                size: 0,
+                sha256: String::new(),
+            },
+        };
+        for (version, expected) in [
+            ("0.1.0", false),
+            ("0.1.1-dev.2", false),
+            ("0.1.1-dev.3", true),
+            ("0.1.1", true),
+            ("0.2.0", true),
+            ("invalid", false),
+        ] {
+            installed.package.version = version.into();
+            assert_eq!(installed.supports_mounted_slide(), expected, "{version}");
+        }
+        installed.package.version = "0.2.0".into();
+        installed.driver = Driver::EpsonV850;
+        assert!(!installed.supports_mounted_slide());
+    }
+
+    #[test]
+    fn empty_store_and_planning_packages_never_provide_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        for driver in Driver::ALL {
+            let store = Store::for_driver(dir.path(), driver);
+            assert_eq!(
+                store.capture_driver().unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            assert!(!store.folder.exists());
+        }
+        let mut package = Package {
+            version: "0.1.1".into(),
+            size: 12,
+            sha256: "ab".repeat(32),
+        };
+        assert!(!Driver::EpsonV850.supports_capture(&package));
+        assert!(Driver::ReflectaRps10m.supports_capture(&package));
+        package.version = "0.2.0-dev.1".into();
+        assert!(Driver::EpsonV850.supports_capture(&package));
+        let store = Store::for_driver(dir.path(), Driver::EpsonV850);
+        let source = dir
+            .path()
+            .join(format!("silvercraft-epson-v850{}", extension()));
+        fs::write(&source, b"wrong digest").unwrap();
+        assert!(store.install_local(&source, package).is_err());
+        assert!(!store.folder.exists());
+    }
 
     #[test]
     fn selects_only_newest_compatible_hashed_worker() {

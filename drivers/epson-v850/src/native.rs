@@ -1,5 +1,8 @@
-//! One observed Epson V850 holder crop over the Epson ESC/I extended protocol.
-use super::PixelRect;
+//! Measured Epson V850 capture fields over the Epson ESC/I extended protocol.
+use super::{
+    HolderField, PixelRect,
+    controls::{Settings, Source},
+};
 use nusb::{
     Endpoint, MaybeFuture,
     descriptors::{ConfigurationDescriptor, DeviceDescriptor, TransferType},
@@ -11,101 +14,223 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Device pixel rectangle for the observed 300 ppi 46 × 107 mm holder origin.
-pub const HOLDER_300PPI: PixelRect = PixelRect {
-    x: 543,
-    y: 1_264,
-    width: 832,
-    height: 1_016,
-};
-/// Device pixel rectangle for the observed 150 ppi holder preview of the same crop.
-pub const HOLDER_150PPI: PixelRect = PixelRect {
-    x: 272,
-    y: 632,
-    width: 416,
-    height: 508,
-};
-
 const USB_ID: (u16, u16) = (0x04b8, 0x0151);
 const USB_REVISION: u16 = 0x0100;
 const PACKET_SIZE: usize = 512;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
-const SCAN_TIMEOUT: Duration = Duration::from_secs(90);
+const WARMUP_TIMEOUT: Duration = Duration::from_secs(15);
+const WARMUP_INTERVAL: Duration = Duration::from_millis(250);
 
 const EXTENDED_ID: [u8; 2] = [0x1c, 0x49];
 const STATUS: [u8; 2] = [0x1c, 0x46];
 const INITIALIZE: [u8; 2] = [0x1b, 0x40];
 const SET_PARAMETERS: [u8; 2] = [0x1c, 0x57];
 const SET_FOCUS: [u8; 2] = [0x1b, 0x70];
-const HOLDER_FOCUS: [u8; 1] = [0x59];
 const READ_PARAMETERS: [u8; 2] = [0x1c, 0x53];
 const START_CAPTURE: [u8; 2] = [0x1c, 0x47];
 const ACK: [u8; 1] = [0x06];
 const READY: [u8; 16] = [0x01, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0];
 const HOLDER_READY: [u8; 16] = [0x01, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0];
 
-// Matches the observed 64-byte parameter block. The source selects the dry
-// transparency holder. The format is interleaved RGB with 16-bit samples.
-const RGB_300_PARAMETERS: [u8; 64] = [
-    0x2c, 0x01, 0, 0, 0x2c, 0x01, 0, 0, 0x1f, 0x02, 0, 0, 0xf0, 0x04, 0, 0, 0x40, 0x03, 0, 0, 0xf8,
-    0x03, 0, 0, 0x13, 0x10, 0x01, 0, 0x0d, 0x02, 0, 0, 0x01, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-const RGB_150_PARAMETERS: [u8; 64] = [
-    0x96, 0, 0, 0, 0x96, 0, 0, 0, 0x10, 0x01, 0, 0, 0x78, 0x02, 0, 0, 0xa0, 0x01, 0, 0, 0xfc, 0x01,
-    0, 0, 0x13, 0x10, 0x01, 0, 0x1a, 0x02, 0, 0, 0x01, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-const BLOCK_BYTES: usize = 64_896;
-
-struct HolderProfile {
-    geometry: PixelRect,
-    parameters: [u8; 64],
-    header: [u8; 14],
-    blocks: usize,
-    final_bytes: usize,
+// These device selectors describe measured setups. They have no public
+// configuration or serialization path. In particular, gamma is a table
+// selector and brightness is not an exposure or light-output control.
+#[derive(Clone, Copy)]
+enum HolderFocus {
+    DryHolder = 0x59,
 }
 
-impl HolderProfile {
-    const fn frame_bytes(&self) -> usize {
+struct Processing {
+    scan_mode: u8,
+    gamma_selector: u8,
+    brightness: i8,
+    color_correction: u8,
+    halftone_selector: u8,
+    threshold: u8,
+    auto_area_segmentation: bool,
+    sharpness: i8,
+    mirrored: bool,
+    film_type: u8,
+}
+
+const HOLDER_PROCESSING: Processing = Processing {
+    scan_mode: 0,
+    gamma_selector: 2,
+    brightness: 0,
+    color_correction: 0,
+    halftone_selector: 1,
+    threshold: 128,
+    auto_area_segmentation: false,
+    sharpness: 0,
+    mirrored: false,
+    // Preserve the measured positive-film scanner setting for transmission data.
+    film_type: 0,
+};
+
+// FS S after ESC @ on the measured GT-X980. Verify these defaults on every
+// reflective acquisition before sending FS W. No focus command is needed.
+const PRINT_PROCESSING: Processing = Processing {
+    gamma_selector: 1,
+    color_correction: 128,
+    halftone_selector: 0,
+    ..HOLDER_PROCESSING
+};
+
+struct CaptureProfile {
+    settings: Settings,
+    field: HolderField,
+    geometry: PixelRect,
+    lines: u8,
+    processing: Processing,
+}
+
+impl CaptureProfile {
+    fn new(settings: Settings) -> io::Result<Self> {
+        let profile = settings.profile()?;
+        Ok(Self {
+            settings,
+            field: profile.field,
+            geometry: profile.geometry,
+            lines: profile.rows_per_block,
+            processing: match settings.source {
+                Source::DryHolder => HOLDER_PROCESSING,
+                Source::Reflective => PRINT_PROCESSING,
+            },
+        })
+    }
+
+    // Epson ESC/I FS W, offsets 0 through 23 are six little-endian words.
+    // The remaining fields follow JIS-295 §4.32 with measured GT-X980 values.
+    fn parameters(&self) -> [u8; 64] {
+        let PixelRect {
+            x,
+            y,
+            width,
+            height,
+        } = self.geometry;
+        let mut data = [0; 64];
+        let ppi = self.settings.resolution_ppi;
+        for (target, value) in data[..24]
+            .chunks_exact_mut(4)
+            .zip([ppi, ppi, x, y, width, height])
+        {
+            target.copy_from_slice(&value.to_le_bytes());
+        }
+        let tone = &self.processing;
+        data[24] = self.settings.channels as u8;
+        data[25] = self.settings.bits_per_channel;
+        data[26] = self.settings.source as u8;
+        data[27] = tone.scan_mode;
+        data[28] = self.lines;
+        data[29] = tone.gamma_selector;
+        data[30] = tone.brightness as u8;
+        data[31] = tone.color_correction;
+        data[32] = tone.halftone_selector;
+        data[33] = tone.threshold;
+        data[34] = u8::from(tone.auto_area_segmentation);
+        data[35] = tone.sharpness as u8;
+        data[36] = u8::from(tone.mirrored);
+        data[37] = tone.film_type;
+        data
+    }
+
+    fn frame_bytes(&self) -> usize {
         self.geometry.width as usize * self.geometry.height as usize * 6
+    }
+
+    fn scan_timeout(&self) -> Duration {
+        Duration::from_secs(self.field.scan_timeout_secs())
+    }
+
+    // FS I, section 4.30. The base grid describes physical extent, not the
+    // maximum output ppi. The glass and transparency unit report distinct areas.
+    fn check_field(&self, identity: &[u8; 80]) -> io::Result<()> {
+        let area = match self.field {
+            HolderField::Standard => return Ok(()),
+            HolderField::Center35mm => 36,
+            HolderField::ReflectivePrint => 20,
+        };
+        let word =
+            |offset: usize| u32::from_le_bytes(identity[offset..offset + 4].try_into().unwrap());
+        let (base, min, max, line_limit) = (word(4), word(8), word(12), word(16));
+        let ppi = self.settings.resolution_ppi;
+        let g = self.geometry;
+        let fits = |extent: u32, available: u32| {
+            u64::from(extent) * u64::from(base) <= u64::from(available) * u64::from(ppi)
+        };
+        if base != 4800
+            || min == 0
+            || !(min..=max).contains(&ppi)
+            || g.width > line_limit
+            || !fits(g.x + g.width, word(area))
+            || !fits(g.y + g.height, word(area + 4))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "The Epson scanner does not report the limits required for this capture area.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn block_bytes(&self) -> usize {
+        self.geometry.width as usize * 6 * usize::from(self.lines)
+    }
+
+    // FS G counts only blocks that require an ACK. A final block with the
+    // same number of rows as an intermediate block still ends the transfer.
+    fn blocks(&self) -> usize {
+        (self.frame_bytes() - 1) / self.block_bytes()
+    }
+
+    fn final_bytes(&self) -> usize {
+        self.frame_bytes() - self.blocks() * self.block_bytes()
+    }
+
+    fn header(&self) -> [u8; 14] {
+        let mut header = [0; 14];
+        header[..2].copy_from_slice(&[2, 0x12]);
+        for (field, n) in header[2..].chunks_exact_mut(4).zip([
+            self.block_bytes(),
+            self.blocks(),
+            self.final_bytes(),
+        ]) {
+            field.copy_from_slice(&(n as u32).to_le_bytes());
+        }
+        header
     }
 }
 
-const RGB_300: HolderProfile = HolderProfile {
-    geometry: HOLDER_300PPI,
-    parameters: RGB_300_PARAMETERS,
-    header: [0x02, 0x12, 0x80, 0xfd, 0, 0, 0x4e, 0, 0, 0, 0, 0x27, 0, 0],
-    blocks: 78,
-    final_bytes: 9_984,
-};
-const RGB_150: HolderProfile = HolderProfile {
-    geometry: HOLDER_150PPI,
-    parameters: RGB_150_PARAMETERS,
-    header: [
-        0x02, 0x12, 0x80, 0xfd, 0, 0, 0x13, 0, 0, 0, 0x80, 0x88, 0, 0,
-    ],
-    blocks: 19,
-    final_bytes: 34_944,
-};
-const _: () = {
-    assert!(BLOCK_BYTES * RGB_300.blocks + RGB_300.final_bytes == RGB_300.frame_bytes());
-    assert!(BLOCK_BYTES * RGB_150.blocks + RGB_150.final_bytes == RGB_150.frame_bytes());
-};
+/// Capture only a listed RGB16 dry-holder profile. Validate it before USB access.
+pub fn capture_holder_at(location: &str, resolution_ppi: u32) -> io::Result<RawFrame> {
+    capture_configured_at(
+        location,
+        Settings {
+            resolution_ppi,
+            ..Settings::default()
+        },
+    )
+}
+
+/// Resolve all capture fields and reject unsupported formats before USB access.
+pub fn capture_configured_at(location: &str, settings: Settings) -> io::Result<RawFrame> {
+    let selected = CaptureProfile::new(settings)?;
+    capture(&mut UsbSession::open(location)?, &selected)
+}
 
 /// Identify the supported device revision by its extended identity reply.
 pub fn identify_at(location: &str) -> io::Result<String> {
-    identify(&mut UsbSession::open(location)?).map(str::to_owned)
+    identify(&mut UsbSession::open(location)?).map(|_| "1.11".to_owned())
 }
 
 /// Acquire the observed 300 ppi holder crop. `RawFrame` reports actual image dimensions.
 pub fn capture_holder_300ppi(location: &str) -> io::Result<RawFrame> {
-    capture(&mut UsbSession::open(location)?, &RGB_300)
+    capture_holder_at(location, 300)
 }
 
 /// Acquire the observed 150 ppi holder preview with its native optical resolution.
 pub fn capture_holder_150ppi(location: &str) -> io::Result<RawFrame> {
-    capture(&mut UsbSession::open(location)?, &RGB_150)
+    capture_holder_at(location, 150)
 }
 
 trait Wire {
@@ -113,24 +238,21 @@ trait Wire {
     fn read(&mut self, bytes: usize, timeout: Duration) -> io::Result<Vec<u8>>;
 }
 
-fn identify(wire: &mut impl Wire) -> io::Result<&'static str> {
+fn identify(wire: &mut impl Wire) -> io::Result<[u8; 80]> {
     // Epson's published FS I exchange returns the 80 identity bytes directly.
     wire.write(&EXTENDED_ID)?;
-    let response = wire.read(80, COMMAND_TIMEOUT)?;
-    let known = response
-        .as_slice()
-        .first_chunk::<80>()
-        .is_some_and(|identity| {
-            response.len() == identity.len()
-                && &identity[..2] == b"B8"
-                && &identity[46..53] == b"GT-X980"
-                && identity[53..62]
-                    .iter()
-                    .all(|&value| matches!(value, 0 | b' '))
-                && &identity[62..66] == b"1.11"
-        });
-    if known {
-        Ok("1.11")
+    let identity: [u8; 80] = wire
+        .read(80, COMMAND_TIMEOUT)?
+        .try_into()
+        .map_err(|_| invalid("Unexpected Epson identity length."))?;
+    if &identity[..2] == b"B8"
+        && &identity[46..53] == b"GT-X980"
+        && identity[53..62]
+            .iter()
+            .all(|&value| matches!(value, 0 | b' '))
+        && &identity[62..66] == b"1.11"
+    {
+        Ok(identity)
     } else {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -140,15 +262,80 @@ fn identify(wire: &mut impl Wire) -> io::Result<&'static str> {
 }
 
 fn check_ready(wire: &mut impl Wire, expected: &[[u8; 16]]) -> io::Result<()> {
-    wire.write(&STATUS)?;
-    let status = wire.read(READY.len(), COMMAND_TIMEOUT)?;
-    if !expected.iter().any(|known| status == *known) {
+    wait_for_ready(wire, expected, WARMUP_TIMEOUT)
+}
+
+fn wait_for_ready(
+    wire: &mut impl Wire,
+    expected: &[[u8; 16]],
+    timeout: Duration,
+) -> io::Result<()> {
+    // Epson ESC/I §4.31, FS F byte 0 bit 1. Poll only while warm-up is
+    // the sole difference from a measured state. Never repeat FS G.
+    let deadline = Instant::now() + timeout;
+    loop {
+        wire.write(&STATUS)?;
+        let status = wire.read(READY.len(), COMMAND_TIMEOUT)?;
+        if expected.iter().any(|known| status == *known) {
+            return Ok(());
+        }
+        let warming = expected.iter().any(|known| {
+            let mut warming = *known;
+            warming[0] |= 0x02;
+            status == warming
+        });
+        if !warming {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "The Epson scanner is not ready for the selected source. Check the cover and scanner lights.",
+            ));
+        }
+        if deadline.saturating_duration_since(Instant::now()) <= WARMUP_INTERVAL {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The Epson scanner is still warming up. Wait for a steady light before scanning.",
+            ));
+        }
+        std::thread::sleep(WARMUP_INTERVAL);
+    }
+}
+
+fn check_header(header: &[u8], profile: &CaptureProfile) -> io::Result<()> {
+    if header == profile.header() {
+        return Ok(());
+    }
+    // ESC/I §§3.3–3.4. Never accept a partially matching geometry or log
+    // the raw reply, which might belong to an interrupted transfer.
+    let [0x02, status, ..] = header else {
+        return Err(invalid(
+            "Invalid Epson scan start (FS G). Check the scanner connection.",
+        ));
+    };
+    if *status == 0x92 {
+        let accessory = match profile.settings.source {
+            Source::DryHolder => "holder",
+            Source::Reflective => "document mat",
+        };
+        return Err(io::Error::other(format!(
+            "The Epson declined scan start (FS G status 0x92). Wait for a steady light and check the {accessory} before starting a new scan."
+        )));
+    }
+    if status & 0x80 != 0 {
+        return Err(io::Error::other(format!(
+            "The Epson scanner reported a device error (FS G status 0x{status:02x}). Check the scanner lights and cover."
+        )));
+    }
+    if status & 0x40 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "The Epson holder scanner is not in the measured ready state.",
+            format!(
+                "The Epson scanner is not ready (FS G status 0x{status:02x}). Close other scanning apps and wait for a steady light."
+            ),
         ));
     }
-    Ok(())
+    Err(invalid(format!(
+        "The Epson scan header differs from the selected RGB profile (FS G status 0x{status:02x}). No image was accepted."
+    )))
 }
 
 fn acknowledged(wire: &mut impl Wire, payload: &[u8], operation: &str) -> io::Result<()> {
@@ -161,35 +348,68 @@ fn acknowledged(wire: &mut impl Wire, payload: &[u8], operation: &str) -> io::Re
     Ok(())
 }
 
-fn capture(wire: &mut impl Wire, profile: &HolderProfile) -> io::Result<RawFrame> {
-    identify(wire)?;
+fn initialize_capture(wire: &mut impl Wire, profile: &CaptureProfile) -> io::Result<()> {
+    profile.check_field(&identify(wire)?)?;
     check_ready(wire, &[READY, HOLDER_READY])?;
-    acknowledged(wire, &INITIALIZE, "initialization")?;
-    acknowledged(wire, &SET_PARAMETERS, "the parameter command")?;
-    acknowledged(wire, &profile.parameters, "the holder profile")?;
-    acknowledged(wire, &SET_FOCUS, "the focus command")?;
-    acknowledged(wire, &HOLDER_FOCUS, "holder focus")?;
-    wire.write(&READ_PARAMETERS)?;
-    if wire.read(profile.parameters.len(), COMMAND_TIMEOUT)? != profile.parameters {
-        return Err(invalid(
-            "The holder parameters did not round-trip unchanged.",
-        ));
-    }
-    check_ready(wire, &[HOLDER_READY])?;
+    acknowledged(wire, &INITIALIZE, "initialization")
+}
 
-    let mut image = Vec::new();
-    image
-        .try_reserve_exact(profile.frame_bytes())
-        .map_err(io::Error::other)?;
-    let deadline = Instant::now() + SCAN_TIMEOUT;
-    wire.write(&START_CAPTURE)?;
-    if wire.read(profile.header.len(), time_left(deadline)?)? != profile.header {
+fn read_parameters(wire: &mut impl Wire) -> io::Result<[u8; 64]> {
+    wire.write(&READ_PARAMETERS)?;
+    wire.read(64, COMMAND_TIMEOUT)?
+        .try_into()
+        .map_err(|_| invalid("Expected 64 Epson parameter bytes."))
+}
+
+fn set_holder_focus(wire: &mut impl Wire, focus: HolderFocus) -> io::Result<()> {
+    acknowledged(wire, &SET_FOCUS, "the focus command")?;
+    acknowledged(wire, &[focus as u8], "holder focus")
+}
+
+fn capture(wire: &mut impl Wire, profile: &CaptureProfile) -> io::Result<RawFrame> {
+    initialize_capture(wire, profile)?;
+    let parameters = profile.parameters();
+    if profile.settings.source == Source::Reflective {
+        let defaults = read_parameters(wire)?;
+        // Change only the raster, sample format, and rows per block. Require
+        // option 0, normal mode, and all processing and reserved bytes intact.
+        if defaults[26..28] != parameters[26..28] || defaults[29..] != parameters[29..] {
+            return Err(invalid(
+                "Unexpected Epson initialization defaults for a print. No scan started.",
+            ));
+        }
+    }
+    acknowledged(wire, &SET_PARAMETERS, "the parameter command")?;
+    acknowledged(wire, &parameters, "the capture profile")?;
+    let ready = match profile.settings.source {
+        Source::DryHolder => {
+            set_holder_focus(wire, HolderFocus::DryHolder)?;
+            HOLDER_READY
+        }
+        Source::Reflective => READY,
+    };
+    if read_parameters(wire)? != parameters {
         return Err(invalid(
-            "The Epson scan header differs from the selected RGB holder profile.",
+            "The Epson parameters did not round-trip unchanged.",
         ));
     }
-    for (index, length) in std::iter::repeat_n(BLOCK_BYTES, profile.blocks)
-        .chain(std::iter::once(profile.final_bytes))
+    check_ready(wire, &[ready])?;
+    read_rgb(wire, profile)
+}
+
+fn read_rgb(wire: &mut impl Wire, profile: &CaptureProfile) -> io::Result<RawFrame> {
+    // Decode directly into the frame. A second whole raster would add
+    // more than 300 MiB of peak memory for the 2400 ppi holder profile.
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(profile.frame_bytes() / 2)
+        .map_err(io::Error::other)?;
+    let deadline = Instant::now() + profile.scan_timeout();
+    wire.write(&START_CAPTURE)?;
+    let header = wire.read(profile.header().len(), time_left(deadline)?)?;
+    check_header(&header, profile)?;
+    for (index, length) in std::iter::repeat_n(profile.block_bytes(), profile.blocks())
+        .chain(std::iter::once(profile.final_bytes()))
         .enumerate()
     {
         let data = wire.read(length + 1, time_left(deadline)?)?;
@@ -199,13 +419,17 @@ fn capture(wire: &mut impl Wire, profile: &HolderProfile) -> io::Result<RawFrame
                 "The Epson raster block is incomplete or returned an unexpected status.",
             ));
         }
-        image.extend_from_slice(&data[..length]);
+        let (words, tail) = data[..length].as_chunks::<2>();
+        if !tail.is_empty() {
+            return Err(invalid("The Epson block ended inside a sample."));
+        }
+        samples.extend(words.iter().copied().map(u16::from_le_bytes));
         // The last block completes the transfer without a host acknowledgment.
-        if index < profile.blocks {
+        if index < profile.blocks() {
             wire.write(&ACK)?;
         }
     }
-    RawFrame::from_le_rgb16(profile.geometry.width, profile.geometry.height, &image)
+    RawFrame::new(profile.geometry.width, profile.geometry.height, samples)
 }
 
 fn time_left(deadline: Instant) -> io::Result<Duration> {
@@ -389,7 +613,49 @@ fn checked_read(complete: Completion, expected: usize) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{HOLDER_RESOLUTIONS, holder_geometry};
     use std::collections::VecDeque;
+
+    fn profile(resolution_ppi: u32) -> CaptureProfile {
+        CaptureProfile::new(Settings {
+            resolution_ppi,
+            ..Settings::default()
+        })
+        .unwrap()
+    }
+
+    fn print() -> CaptureProfile {
+        CaptureProfile::new(Settings {
+            source: Source::Reflective,
+            ..Settings::default()
+        })
+        .unwrap()
+    }
+
+    fn print_defaults() -> [u8; 64] {
+        let mut defaults = [0; 64];
+        defaults[29] = 1;
+        defaults[31] = 128;
+        defaults[33] = 128;
+        defaults
+    }
+
+    fn print_parameters() -> [u8; 64] {
+        let mut bytes = print_defaults();
+        bytes[..8].copy_from_slice(&[0x2c, 1, 0, 0, 0x2c, 1, 0, 0]);
+        bytes[16..26].copy_from_slice(&[0x40, 5, 0, 0, 0xa0, 7, 0, 0, 0x13, 16]);
+        bytes[28] = 8;
+        bytes
+    }
+
+    #[test]
+    fn host_geometry_matches_every_worker_profile() {
+        for &ppi in HOLDER_RESOLUTIONS {
+            let profile = profile(ppi);
+            assert_eq!(profile.settings.resolution_ppi, ppi);
+            assert_eq!(profile.geometry, holder_geometry(ppi).unwrap());
+        }
+    }
 
     #[derive(Debug)]
     enum Exchange {
@@ -409,22 +675,43 @@ mod tests {
             });
         }
 
-        fn prepared(profile: &HolderProfile) -> Self {
+        fn prepared(profile: &CaptureProfile) -> Self {
+            if profile.settings.source == Source::Reflective {
+                let mut wire = Self::print_setup(&print_defaults());
+                wire.exchange(&SET_PARAMETERS, &ACK);
+                wire.exchange(&print_parameters(), &ACK);
+                wire.exchange(&READ_PARAMETERS, &print_parameters());
+                wire.exchange(&STATUS, &READY);
+                wire.exchange(
+                    &START_CAPTURE,
+                    &[2, 0x12, 0, 0xfc, 0, 0, 243, 0, 0, 0, 0, 0xfc, 0, 0],
+                );
+                return wire;
+            }
             let mut wire = MockWire::default();
             wire.exchange(&EXTENDED_ID, &known_identity());
             wire.exchange(&STATUS, &READY);
             for command in [
                 &INITIALIZE[..],
                 &SET_PARAMETERS,
-                &profile.parameters,
+                &profile.parameters(),
                 &SET_FOCUS,
-                &HOLDER_FOCUS,
+                &[0x59],
             ] {
                 wire.exchange(command, &ACK);
             }
-            wire.exchange(&READ_PARAMETERS, &profile.parameters);
+            wire.exchange(&READ_PARAMETERS, &profile.parameters());
             wire.exchange(&STATUS, &HOLDER_READY);
-            wire.exchange(&START_CAPTURE, &profile.header);
+            wire.exchange(&START_CAPTURE, &profile.header());
+            wire
+        }
+
+        fn print_setup(defaults: &[u8; 64]) -> Self {
+            let mut wire = Self::default();
+            wire.exchange(&EXTENDED_ID, &known_identity());
+            wire.exchange(&STATUS, &HOLDER_READY);
+            wire.exchange(&INITIALIZE, &ACK);
+            wire.exchange(&READ_PARAMETERS, defaults);
             wire
         }
     }
@@ -439,7 +726,7 @@ mod tests {
         }
 
         fn read(&mut self, bytes: usize, timeout: Duration) -> io::Result<Vec<u8>> {
-            assert!(!timeout.is_zero() && timeout <= SCAN_TIMEOUT);
+            assert!(!timeout.is_zero() && timeout <= Duration::from_secs(600));
             match self.0.pop_front() {
                 Some(Exchange::Read {
                     requested,
@@ -453,9 +740,116 @@ mod tests {
         }
     }
 
+    // Matches the observed 64-byte parameter block. The source selects the dry
+    // transparency holder. The format is interleaved RGB with 16-bit samples.
+    const RGB_300_PARAMETERS: [u8; 64] = [
+        0x2c, 0x01, 0, 0, 0x2c, 0x01, 0, 0, 0x1f, 0x02, 0, 0, 0xf0, 0x04, 0, 0, 0x40, 0x03, 0, 0,
+        0xf8, 0x03, 0, 0, 0x13, 0x10, 0x01, 0, 0x0d, 0x02, 0, 0, 0x01, 0x80, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    const RGB_150_PARAMETERS: [u8; 64] = [
+        0x96, 0, 0, 0, 0x96, 0, 0, 0, 0x10, 0x01, 0, 0, 0x78, 0x02, 0, 0, 0xa0, 0x01, 0, 0, 0xfc,
+        0x01, 0, 0, 0x13, 0x10, 0x01, 0, 0x1a, 0x02, 0, 0, 0x01, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    #[test]
+    fn configured_setup_reads_back_all_sixty_four_bytes_before_optics() {
+        let profile = CaptureProfile::new(Settings::default()).unwrap();
+        assert_eq!(profile.parameters(), RGB_300_PARAMETERS);
+        let mut wire = MockWire::default();
+        wire.exchange(&EXTENDED_ID, &known_identity());
+        wire.exchange(&STATUS, &READY);
+        for payload in [
+            &INITIALIZE[..],
+            &SET_PARAMETERS,
+            &RGB_300_PARAMETERS,
+            &SET_FOCUS,
+            &[0x59],
+        ] {
+            wire.exchange(payload, &ACK);
+        }
+        let mut mismatched = RGB_300_PARAMETERS;
+        mismatched[63] = 1;
+        wire.exchange(&READ_PARAMETERS, &mismatched);
+        assert_eq!(
+            capture(&mut wire, &profile).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(wire.0.is_empty());
+    }
+
+    #[test]
+    fn published_fields_reproduce_both_observed_profiles() {
+        assert_eq!(profile(150).parameters(), RGB_150_PARAMETERS);
+        assert_eq!(profile(300).parameters(), RGB_300_PARAMETERS);
+        assert_eq!(
+            profile(150).header(),
+            [2, 0x12, 0x80, 0xfd, 0, 0, 19, 0, 0, 0, 0x80, 0x88, 0, 0]
+        );
+        assert_eq!(
+            profile(300).header(),
+            [2, 0x12, 0x80, 0xfd, 0, 0, 78, 0, 0, 0, 0, 0x27, 0, 0]
+        );
+        for (ppi, x, y, w, h, block_bytes, blocks, tail) in [
+            (600, 1086, 2528, 1664, 2032, 59_904, 338, 39936),
+            (1200, 2172, 5056, 3328, 4064, 59_904, 1354, 39936),
+            (2400, 4344, 10112, 6656, 8128, 39_936, 8127, 39936),
+            (3200, 7936, 17376, 4608, 3072, 55_296, 1535, 55296),
+            (4800, 11904, 26064, 6912, 4608, 41_472, 4607, 41472),
+            (6400, 15872, 34752, 9216, 6144, 55_296, 6143, 55296),
+        ] {
+            let p = profile(ppi);
+            assert_eq!(
+                holder_geometry(ppi).unwrap(),
+                PixelRect {
+                    x,
+                    y,
+                    width: w,
+                    height: h
+                }
+            );
+            assert_eq!(p.parameters()[..4], ppi.to_le_bytes());
+            assert_eq!(
+                (p.block_bytes(), p.blocks(), p.final_bytes()),
+                (block_bytes, blocks, tail)
+            );
+            assert_eq!(p.frame_bytes(), blocks * block_bytes + tail);
+            assert_eq!(
+                p.scan_timeout().as_secs(),
+                if ppi > 2400 { 600 } else { 300 }
+            );
+            let mut expected = RGB_300_PARAMETERS;
+            for (chunk, value) in expected[..24]
+                .chunks_exact_mut(4)
+                .zip([ppi, ppi, x, y, w, h])
+            {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            expected[28] = (block_bytes / (w as usize * 6)) as u8;
+            assert_eq!(p.parameters(), expected);
+        }
+        assert_eq!(
+            capture_holder_at("invalid", 601).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
     fn known_identity() -> [u8; 80] {
         let mut identity = [0; 80];
         identity[..2].copy_from_slice(b"B8");
+        for (i, n) in [
+            (4, 4800u32),
+            (8, 25),
+            (12, 12800),
+            (16, 40800),
+            (20, 1344 * 16),
+            (24, 1952 * 16),
+            (36, 28320),
+            (40, 46560),
+        ] {
+            identity[i..i + 4].copy_from_slice(&n.to_le_bytes());
+        }
         identity[46..53].copy_from_slice(b"GT-X980");
         identity[53..62].fill(b' ');
         identity[62..66].copy_from_slice(b"1.11");
@@ -463,15 +857,127 @@ mod tests {
     }
 
     #[test]
+    fn print_checks_flatbed_limits_before_initialization() {
+        let selected = print();
+        let mut identity = known_identity();
+        identity[36..44].fill(0);
+        selected.check_field(&identity).unwrap();
+        for (i, n) in [
+            (4, 0u32),
+            (8, 301),
+            (12, 299),
+            (16, 1343),
+            (20, 1344 * 16 - 1),
+            (24, 1952 * 16 - 1),
+        ] {
+            let mut id = known_identity();
+            id[i..i + 4].copy_from_slice(&n.to_le_bytes());
+            let mut wire = MockWire::default();
+            wire.exchange(&EXTENDED_ID, &id);
+            assert_eq!(
+                capture(&mut wire, &selected).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            assert!(wire.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn print_rejects_changed_defaults_readback_or_holder_state_before_optics() {
+        let selected = print();
+        for offset in (26..28).chain(29..64) {
+            let mut defaults = print_defaults();
+            defaults[offset] ^= 1;
+            let mut wire = MockWire::print_setup(&defaults);
+            assert_eq!(
+                capture(&mut wire, &selected).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(wire.0.is_empty());
+        }
+        for mismatch in [true, false] {
+            let mut wire = MockWire::print_setup(&print_defaults());
+            wire.exchange(&SET_PARAMETERS, &ACK);
+            wire.exchange(&print_parameters(), &ACK);
+            let mut readback = print_parameters();
+            readback[63] = u8::from(mismatch);
+            wire.exchange(&READ_PARAMETERS, &readback);
+            if !mismatch {
+                wire.exchange(&STATUS, &HOLDER_READY);
+            }
+            let error = capture(&mut wire, &selected).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                if mismatch {
+                    io::ErrorKind::InvalidData
+                } else {
+                    io::ErrorKind::WouldBlock
+                }
+            );
+            assert!(wire.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn rejected_print_does_not_repeat_start_or_request_a_raster() {
+        let mut wire = MockWire::prepared(&print());
+        let Some(Exchange::Read { received, .. }) = wire.0.back_mut() else {
+            unreachable!()
+        };
+        received[1] = 0x92;
+        let error = capture(&mut wire, &print()).unwrap_err();
+        assert!(error.to_string().contains("document mat"));
+        assert!(wire.0.is_empty());
+    }
+
+    #[test]
+    fn center_crop_checks_device_limits_before_initialization() {
+        for ppi in [3200, 4800, 6400] {
+            let selected = profile(ppi);
+            selected.check_field(&known_identity()).unwrap();
+            for (i, n) in [
+                (4, 0),
+                (8, ppi + 1),
+                (12, ppi - 1),
+                (16, selected.geometry.width - 1),
+                (36, 1),
+                (40, 1),
+            ] {
+                let mut id = known_identity();
+                id[i..i + 4].copy_from_slice(&n.to_le_bytes());
+                let mut wire = MockWire::default();
+                wire.exchange(&EXTENDED_ID, &id);
+                assert_eq!(
+                    capture(&mut wire, &selected).unwrap_err().kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert!(wire.0.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn measured_rgb_stream_preserves_samples_and_acks_only_intermediate_blocks() {
-        for profile in [&RGB_300, &RGB_150] {
+        let one_line = CaptureProfile {
+            geometry: PixelRect {
+                x: 0,
+                y: 0,
+                width: 3,
+                height: 2,
+            },
+            lines: 1,
+            ..profile(2400)
+        };
+        assert_eq!(print().scan_timeout(), Duration::from_secs(300));
+        assert_eq!(print().frame_bytes() / 2, 7_870_464);
+        for profile in [&profile(300), &profile(150), &one_line, &print()] {
             let mut wire = MockWire::prepared(profile);
             let sample = [0x34, 0x12, 0xff, 0xff, 0x00, 0x08];
-            for index in 0..=profile.blocks {
-                let size = if index < profile.blocks {
-                    BLOCK_BYTES
+            for index in 0..=profile.blocks() {
+                let size = if index < profile.blocks() {
+                    profile.block_bytes()
                 } else {
-                    profile.final_bytes
+                    profile.final_bytes()
                 };
                 let mut received = sample.repeat(size / sample.len());
                 received[0] = index as u8;
@@ -480,7 +986,7 @@ mod tests {
                     requested: size + 1,
                     received,
                 });
-                if index < profile.blocks {
+                if index < profile.blocks() {
                     wire.0.push_back(Exchange::Write(ACK.to_vec()));
                 }
             }
@@ -492,7 +998,7 @@ mod tests {
             );
             assert_eq!(&frame.samples()[..3], &[0x1200, 0xffff, 0x0800]);
             assert_eq!(
-                &frame.samples()[BLOCK_BYTES / 2..BLOCK_BYTES / 2 + 3],
+                &frame.samples()[profile.block_bytes() / 2..profile.block_bytes() / 2 + 3],
                 &[0x1201, 0xffff, 0x0800]
             );
             assert_eq!(frame.samples().len() * 2, profile.frame_bytes());
@@ -506,7 +1012,7 @@ mod tests {
         let mut wire = MockWire::default();
         wire.exchange(&EXTENDED_ID, &bad);
         assert_eq!(
-            capture(&mut wire, &RGB_300).unwrap_err().kind(),
+            capture(&mut wire, &profile(300)).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
         assert!(wire.0.is_empty());
@@ -514,25 +1020,76 @@ mod tests {
         let mut wire = MockWire::default();
         wire.exchange(&EXTENDED_ID, &known_identity());
         let mut status = READY;
-        status[0] |= 0x02;
+        // A simultaneous warm-up and fatal error must never trigger polling.
+        status[0] |= 0x82;
         wire.exchange(&STATUS, &status);
         assert_eq!(
-            capture(&mut wire, &RGB_300).unwrap_err().kind(),
+            capture(&mut wire, &profile(300)).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
         assert!(wire.0.is_empty());
     }
 
     #[test]
+    fn warmup_rechecks_only_status_and_requires_the_selected_holder() {
+        let mut warming = HOLDER_READY;
+        warming[0] |= 0x02;
+        let mut wire = MockWire::default();
+        wire.exchange(&STATUS, &warming);
+        wire.exchange(&STATUS, &HOLDER_READY);
+        check_ready(&mut wire, &[HOLDER_READY]).unwrap();
+        assert!(wire.0.is_empty());
+
+        wire.exchange(&STATUS, &warming);
+        assert_eq!(
+            wait_for_ready(&mut wire, &[HOLDER_READY], Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        wire.exchange(&STATUS, &warming);
+        assert_eq!(
+            check_ready(&mut wire, &[READY]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(wire.0.is_empty());
+    }
+
+    #[test]
+    fn scan_start_errors_never_repeat_the_command_or_read_the_raster() {
+        for (byte, value, kind) in [
+            (0, 0, io::ErrorKind::InvalidData),
+            (1, 0x52, io::ErrorKind::WouldBlock),
+            (1, 0x92, io::ErrorKind::Other),
+            (1, 0xd2, io::ErrorKind::Other),
+            (6, 0x01, io::ErrorKind::InvalidData),
+        ] {
+            let mut wire = MockWire::prepared(&profile(150));
+            let Some(Exchange::Read { received, .. }) = wire.0.back_mut() else {
+                panic!("expected the scan header");
+            };
+            received[byte] = value;
+            let error = capture(&mut wire, &profile(150)).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert!(error.to_string().contains("FS G"));
+            assert!(wire.0.is_empty());
+        }
+    }
+
+    #[test]
     fn malformed_raster_stops_without_ack_or_partial_frame() {
-        for received in [vec![0; BLOCK_BYTES - 1], vec![0x80; BLOCK_BYTES + 1]] {
-            let mut wire = MockWire::prepared(&RGB_300);
+        let selected = &profile(300);
+        for received in [
+            vec![0; selected.block_bytes() - 1],
+            vec![0x80; selected.block_bytes() + 1],
+        ] {
+            let mut wire = MockWire::prepared(selected);
             wire.0.push_back(Exchange::Read {
-                requested: BLOCK_BYTES + 1,
+                requested: selected.block_bytes() + 1,
                 received,
             });
             assert_eq!(
-                capture(&mut wire, &RGB_300).unwrap_err().kind(),
+                capture(&mut wire, selected).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
             assert!(wire.0.is_empty());

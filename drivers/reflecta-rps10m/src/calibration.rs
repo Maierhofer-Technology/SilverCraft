@@ -2,8 +2,11 @@
 
 /// Full detector width in the measured calibration exchange.
 pub const SENSOR_COLUMNS: usize = 7_185;
+#[cfg(feature = "device")]
 pub(crate) const CALIBRATION_ROWS: u8 = 140;
+#[cfg(feature = "device")]
 pub(crate) const CALIBRATION_ROW_BYTES: usize = 2 + 2 * SENSOR_COLUMNS;
+#[cfg(feature = "device")]
 const ROWS_PER_CHANNEL: usize = CALIBRATION_ROWS as usize / 4;
 
 /// RGB means from the full sensor and the selected columns of one acquisition.
@@ -51,6 +54,7 @@ impl ShadingCalibration {
     }
 }
 
+#[cfg(feature = "device")]
 pub(crate) fn decode_shading(wire: &[u8], mask: &[u8], width: u16) -> Option<ShadingCalibration> {
     if wire.len() != CALIBRATION_ROW_BYTES * usize::from(CALIBRATION_ROWS)
         || mask.len() != SENSOR_COLUMNS
@@ -95,7 +99,7 @@ pub(crate) fn decode_shading(wire: &[u8], mask: &[u8], width: u16) -> Option<Sha
     ShadingCalibration::from_means(targets, columns)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "device"))]
 mod tests {
     use super::*;
 
