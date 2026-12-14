@@ -27,6 +27,9 @@ Use tool-neutral names that describe the work, such as `feature/mounted-slides` 
 
 Use [DESIGN.md](DESIGN.md) for the application shell, workspace controls, scanner selection, Settings and image inspection. The maintainer authorizes direct reuse of their TerraCraft UI code. The independent protocol implementation rules above apply to scanner acquisition.
 
-## Local disk usage
+## Release versions and macOS cleanup
 
-Check free disk space before building or downloading release artifacts on the maintainer's Mac. Reuse an existing target directory and the hosted release builds. Download only the artifact needed for installation or verification. After the last verification, delete the task's local Cargo build products, temporary build and test directories, unpacked staging copies, and redundant release downloads. Verify the recovered space. Preserve installed applications, source checkouts, private film captures, and build caches shared with other projects.
+- Ship backward-compatible bug fixes as patch releases from the affected release line. Keep new features on the next minor version and carry the patch forward. Give each release its own review, tag, notes, and verification.
+- Before building or downloading release artifacts on the maintainer's Mac, check free space. Reuse an existing target directory and the hosted release builds. Download only the artifact needed for installation or verification.
+- After each successful release, finish verification and stop any remaining build and test jobs for that release. Remove all release-specific Rust artifacts from the app and driver workspaces, including Cargo target directories, incremental outputs, intermediate object files, and temporary toolchain copies. Remove temporary build and test directories, logs, synthetic fixtures, unpacked staging copies, and redundant release downloads. Check for leftovers and report the free space recovered.
+- Preserve installed apps and driver packages, source checkouts, private captures and derived images, user settings, and toolchains or caches shared with other projects. If a directory is shared, remove only files attributable to this release.
