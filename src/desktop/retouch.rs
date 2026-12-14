@@ -215,13 +215,18 @@ fn output_dialog(path: &Path, suffix: &str, title: &str) -> Option<PathBuf> {
     Some(output)
 }
 
-fn run_recipe(path: &Path, frame: &RawFrame, change: Option<Recipe>) -> ResultFrame {
+fn run_recipe(
+    path: &Path,
+    frame: &RawFrame,
+    change: Option<Recipe>,
+    capture: Option<&silvercraft::recipes::Recipe>,
+) -> ResultFrame {
     let mut recipe = match change {
         None => Recipe::load(path, frame)?,
         Some(recipe) => recipe,
     };
     let rendered = (!recipe.is_empty())
-        .then(|| recipe.render(frame))
+        .then(|| recipe.render_capture(frame, capture))
         .transpose()?;
     if recipe.is_dirty() {
         recipe.save(path, frame)?;
@@ -269,6 +274,7 @@ impl Workspace {
             return;
         };
         let frame = Arc::clone(&self.frame);
+        let capture = self.saved_recipe.clone();
         let status = if change.is_some() {
             "Applying repairs…"
         } else {
@@ -276,7 +282,10 @@ impl Workspace {
         };
         self.start_operation(ctx, status, move || {
             Ok(Operation::RepairReady(Box::new(run_recipe(
-                &path, &frame, change,
+                &path,
+                &frame,
+                change,
+                capture.as_ref(),
             ))))
         });
     }
@@ -507,6 +516,13 @@ impl Workspace {
         ui.separator();
         section(ui, "Infrared repair");
         if has_ir {
+            if self
+                .saved_recipe
+                .as_ref()
+                .is_some_and(|r| r.native_infrared())
+            {
+                ui.small("Native IR · Automatic checks alignment in 24 regions and shifts a working copy for the mask. The archive and infrared view retain the original samples.");
+            }
             let infrared = self.repair.view == View::Infrared;
             if ui
                 .selectable_label(infrared, "View infrared")
@@ -824,7 +840,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut tab = Workspace::new(&ctx, super::super::settings::Preferences::default());
         tab.open_file(&ctx, path.clone());
-        tab.apply_repair(&ctx, run_recipe(&path, &tab.frame, None));
+        tab.apply_repair(&ctx, run_recipe(&path, &tab.frame, None, None));
         let click = |tab: &mut Workspace, label: &str| {
             let mut draw = |events| {
                 let input = egui::RawInput {
@@ -980,7 +996,7 @@ mod tests {
         std::fs::write(&sidecar, b"invalid").unwrap();
         let mut tab = Workspace::new(&ctx, super::super::settings::Preferences::default());
         tab.open_file(&ctx, path.clone());
-        tab.apply_repair(&ctx, run_recipe(&path, &tab.frame, None));
+        tab.apply_repair(&ctx, run_recipe(&path, &tab.frame, None, None));
         assert!(!tab.repair.loaded && tab.repair.load_error.is_some());
         tab.load_repairs(&ctx);
         tab.edit_recipe(&ctx, |_| panic!("editing must remain disabled"));
@@ -988,7 +1004,7 @@ mod tests {
         assert_eq!(std::fs::read(&sidecar).unwrap(), b"invalid");
         std::fs::remove_file(sidecar).unwrap();
         tab.open_file(&ctx, path.clone());
-        tab.apply_repair(&ctx, run_recipe(&path, &tab.frame, None));
+        tab.apply_repair(&ctx, run_recipe(&path, &tab.frame, None, None));
         assert!(tab.repair.loaded && tab.repair.load_error.is_none());
     }
 

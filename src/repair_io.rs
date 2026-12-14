@@ -177,7 +177,14 @@ pub fn pair_infrared(source: &Path, infrared: &Path, output: &Path) -> io::Resul
     );
     append_carrier(&mut description, has_mounted_slide_marker(&original));
     if let Some(request) = crate::recipes::parse_request(&original) {
-        crate::recipes::append_request(&mut description, &request)?;
+        // A newly paired image can be a derivative of a native RGBI capture.
+        // Its new IR plane is user-registered, independent of the source request.
+        if request.native_infrared() {
+            description.push_str("\nParent ");
+            description.push_str(&serde_json::to_string(&request).map_err(io::Error::other)?);
+        } else {
+            crate::recipes::append_request(&mut description, &request)?;
+        }
     }
     write_verified_tiff(
         &frame,
@@ -238,7 +245,8 @@ fn export(source: &Path, output: &Path, edits: Edits<'_>) -> io::Result<ExportRe
     if recipe.is_empty() {
         return Err(invalid("Save a dust or scratch repair before exporting."));
     }
-    let rendered = recipe.render(&frame)?;
+    let request = crate::recipes::parse_request(&original);
+    let rendered = recipe.render_capture(&frame, request.as_ref())?;
     if rendered.count == 0 || rendered.frame.samples() == frame.samples() {
         return Err(invalid(
             "The current repair does not change any RGB samples.",

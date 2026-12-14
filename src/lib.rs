@@ -23,6 +23,7 @@ use tiff::{
 mod alignment;
 pub mod dng;
 pub mod driver_packages;
+mod ir_alignment;
 pub mod mcp;
 pub mod measurements;
 pub mod metadata;
@@ -44,6 +45,8 @@ const INFRARED_LINK: &str =
     "SilverCraft auxiliary image: aligned infrared16 in the second TIFF image directory.";
 const INFRARED_DESCRIPTION: &str =
     "SilverCraft aligned infrared auxiliary plane. Samples: 16-bit infrared in top-down row order.";
+const NATIVE_IR_LINK: &str = "SilverCraft auxiliary image: native infrared16 in the second TIFF image directory. Check registration before repair.";
+const NATIVE_IR_DESCRIPTION: &str = "SilverCraft native infrared16. Unshifted II samples in scanner row order. Optical registration is not guaranteed.";
 
 enum FrameOrigin<'a> {
     SyntheticReplay,
@@ -144,6 +147,8 @@ pub struct ScanArea {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScanOptions {
+    /// Ask for one full native RGB16 + IR16 strip gate. Never fall back to RGB.
+    pub infrared: bool,
     pub resolution_ppi: u32,
     pub area: Option<ScanArea>,
     /// Explicit requests are scoped to a verified mounted slide profile.
@@ -153,6 +158,7 @@ pub struct ScanOptions {
 impl Default for ScanOptions {
     fn default() -> Self {
         Self {
+            infrared: false,
             resolution_ppi: 1250,
             area: None,
             slide_exposure_percent: None,
@@ -420,6 +426,8 @@ pub struct ScannerSelection {
     pub carrier: Carrier,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controls: Option<Controls>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    infrared_profile: Option<reflecta_rps10m::controls::InfraredCapabilities>,
     #[serde(skip)]
     backend: ScannerBackend,
     #[serde(skip)]
@@ -549,6 +557,7 @@ impl ScannerSelection {
         }
         let location = &candidate.location;
         let controls = Controls::query(&worker)?;
+        let infrared_profile = recipes::infrared_profile(&worker)?;
         let (backend, model, firmware) = match worker.driver {
             Driver::EpsonV850 => {
                 let firmware = identify_when_ready(|| {
@@ -589,6 +598,7 @@ impl ScannerSelection {
             capabilities: carrier.capabilities(),
             carrier,
             controls,
+            infrared_profile,
             backend,
             worker,
             scan_button_key: button_key(&candidate.usb_id, None),
@@ -720,6 +730,7 @@ impl ScannerSelection {
                 resolution_ppi,
                 area: None,
                 slide_exposure_percent,
+                infrared: false,
             },
             focus,
         )?;
@@ -742,6 +753,9 @@ impl ScannerSelection {
     }
     fn capture(&self, recipe: &Recipe) -> io::Result<reflecta_rps10m::acquisition::CurrentFrame> {
         let operation = match recipe.device {
+            Some(DeviceSettings::ReflectaInfrared(_)) if self.supports_infrared() => {
+                DriverCommand::CaptureInfraredStrip
+            }
             Some(DeviceSettings::Reflecta(settings)) => DriverCommand::CaptureConfigured {
                 mounted_slide: self.is_mounted_slide(),
                 focus: recipe.strip_focus,
@@ -754,6 +768,18 @@ impl ScannerSelection {
         match reply {
             DriverReply::Capture(header) => {
                 let capture = header.decode(&plane)?;
+                if capture.frame.infrared_samples().is_some() != recipe.native_infrared()
+                    || (recipe.native_infrared()
+                        && !capture
+                            .focus
+                            .as_ref()
+                            .is_some_and(|f| f.requested == 1 && f.before_scan.current == 1))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "The driver did not confirm the requested channels and focus. No frame saved.",
+                    ));
+                }
                 if (capture.dpi, capture.frame.width(), capture.frame.height())
                     != (recipe.resolution_ppi, recipe.width, recipe.height)
                 {
@@ -1031,6 +1057,14 @@ pub fn scan_reflecta(
     options: ScanOptions,
 ) -> io::Result<ExportReport> {
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    options.validate_infrared(
+        if mounted {
+            Carrier::MountedSlide
+        } else {
+            Carrier::FilmStrip
+        },
+        focus,
+    )?;
     if mounted && focus.is_some() {
         return Err(invalid(
             "Mounted slides do not accept a manual focus value.",
@@ -1480,12 +1514,25 @@ pub fn open_rgb16_tiff_with_shading(
             "Choose a top-left, packed RGB16 TIFF, up to 1 GiB.",
         ));
     }
-    let has_ir = decoder
-        .get_tag_ascii_string(Tag::ImageDescription)
-        .is_ok_and(|description| {
-            let mut lines = description.lines();
-            lines.next() == Some(GENERATED_BY) && lines.any(|line| line == INFRARED_LINK)
-        });
+    let description = image_description(&mut decoder).unwrap_or_default();
+    let mut markers = description
+        .lines()
+        .filter(|line| matches!(*line, INFRARED_LINK | NATIVE_IR_LINK));
+    let marker = (description.lines().next() == Some(GENERATED_BY))
+        .then(|| markers.next())
+        .flatten();
+    let has_ir = marker.is_some();
+    let native_ir = marker == Some(NATIVE_IR_LINK);
+    if has_ir
+        && (markers.next().is_some()
+            || native_ir
+                != recipes::parse_request(&description).is_some_and(|r| r.native_infrared()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Ambiguous infrared provenance.",
+        ));
+    }
     if has_ir && packed_plane_size(width, height, 4).is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1509,7 +1556,7 @@ pub fn open_rgb16_tiff_with_shading(
         .and_then(|bytes| decode_shading_tag(&bytes, width as usize));
     let mut frame = RawFrame::new(width, height, pixels)?;
     if has_ir {
-        next_infrared_image(&mut decoder, dimensions)?;
+        next_infrared_image(&mut decoder, dimensions, native_ir)?;
         let DecodingResult::U16(samples) = decoder.read_image().map_err(io::Error::other)? else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1535,7 +1582,19 @@ fn top_left_contiguous(decoder: &mut Decoder<File>) -> io::Result<bool> {
     Ok(true)
 }
 
-fn next_infrared_image(decoder: &mut Decoder<File>, dimensions: (u32, u32)) -> io::Result<()> {
+fn infrared_description(native: bool) -> &'static str {
+    if native {
+        NATIVE_IR_DESCRIPTION
+    } else {
+        INFRARED_DESCRIPTION
+    }
+}
+
+fn next_infrared_image(
+    decoder: &mut Decoder<File>,
+    dimensions: (u32, u32),
+    native: bool,
+) -> io::Result<()> {
     decoder.next_image().map_err(io::Error::other)?;
     let description = decoder.get_tag_ascii_string(Tag::ImageDescription).ok();
     if decoder.dimensions().map_err(io::Error::other)? != dimensions
@@ -1545,7 +1604,7 @@ fn next_infrared_image(decoder: &mut Decoder<File>, dimensions: (u32, u32)) -> i
             .map_err(io::Error::other)?
             != PhotometricInterpretation::BlackIsZero.to_u16()
         || !top_left_contiguous(decoder)?
-        || description.as_deref() != Some(INFRARED_DESCRIPTION)
+        || description.as_deref() != Some(infrared_description(native))
         || decoder.more_images()
     {
         return Err(io::Error::new(
@@ -1688,6 +1747,13 @@ fn write_staged_tiff(
         ));
     }
     let infrared = frame.infrared_samples();
+    let native_ir = recipe.is_some_and(Recipe::native_infrared);
+    if native_ir && infrared.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Missing requested native infrared plane.",
+        ));
+    }
     if infrared.is_some() {
         if packed_plane_size(frame.width(), frame.height(), 4).is_none() {
             return Err(io::Error::new(
@@ -1696,7 +1762,11 @@ fn write_staged_tiff(
             ));
         }
         description.push('\n');
-        description.push_str(INFRARED_LINK);
+        description.push_str(if native_ir {
+            NATIVE_IR_LINK
+        } else {
+            INFRARED_LINK
+        });
     }
     let shading_bytes = match origin {
         FrameOrigin::Derived {
@@ -1746,7 +1816,7 @@ fn write_staged_tiff(
                 .new_image::<colortype::Gray16>(frame.width(), frame.height())
                 .map_err(io::Error::other)?;
             let tags = image.encoder();
-            tags.write_tag(Tag::ImageDescription, INFRARED_DESCRIPTION)
+            tags.write_tag(Tag::ImageDescription, infrared_description(native_ir))
                 .map_err(io::Error::other)?;
             write_geometry(tags, unit, resolution)?;
             image.write_data(samples).map_err(io::Error::other)?;
@@ -1778,7 +1848,7 @@ fn write_staged_tiff(
     verify_geometry(&mut decoder, unit, resolution)?;
     verify_tiff_samples(&mut decoder, frame.samples())?;
     if let Some(samples) = infrared {
-        next_infrared_image(&mut decoder, dimensions)?;
+        next_infrared_image(&mut decoder, dimensions, native_ir)?;
         verify_geometry(&mut decoder, unit, resolution)?;
         verify_tiff_samples(&mut decoder, samples)?;
     }

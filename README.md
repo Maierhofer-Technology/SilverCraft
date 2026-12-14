@@ -51,7 +51,7 @@ Use **Settings → Drivers** to review installed versions first, search for anot
 | Epson Perfection V850 Pro | Firmware 1.11. [Dry film holder](docs/bench/2026-12-14-resolution.md) at 150, 300, 600, 1,200 and 2,400 ppi. The [3,200, 4,800 and 6,400 ppi profiles](docs/bench/2026-12-14-recipes.md) capture only the center 36.58 × 24.38 mm of that area. [Paper photos](#scan-a-paper-photo) on the glass at 300 ppi. Epson 0.1.x packages support offline planning only. |
 | Other models | Open a scanner observation to help investigate support. |
 
-Native infrared capture on both scanners is still under investigation. SilverCraft can use a separate registered infrared scan or a two-image HDRi TIFF for repair. [Bench results and remaining checks](docs/bench/2026-12-14.md)
+The reflecta supports [native RGB + infrared on a strip](#infrared-on-a-film-strip) at 1,250 ppi. The Epson still needs a repeatable infrared selector. Both workflows can use a separately registered infrared image or a two-image HDRi TIFF for repair.
 
 ## Scan and organize a roll
 
@@ -75,9 +75,15 @@ On the Epson, choose **Capture → Scan source → Paper photo**. This option re
 2. Place one print up to 10 × 15 cm face down in portrait orientation at the [marked corner](https://files.support.epson.com/docid/cpd4/cpd41530.pdf#page=15). Close the lid gently.
 3. Use **Preview scan** to check the edges before saving. To return to film, remove the mat, reinstall the holder and select **Film holder**.
 
+### Infrared on a film strip
+
+Use SilverCraft 0.6.0 or later and [reflecta driver 0.2.0](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases/tag/v0.2.0) or later. Reconnect the scanner after updating. With a loaded 35 mm color negative strip, choose **Include infrared** in **Capture** or **Include infrared for every frame** in **Scan series…**. This optional setting lasts for the session. It uses the full 1,775 × 1,196 frame at 1,250 ppi, focus 1 and 100% relative exposure. Disabling it restores the previous crop and focus options. Mounted slides use RGB only.
+
+Each numbered TIFF holds the native RGB16 image and a second Gray16 infrared image. Both are verified before the next advance. SilverCraft stops on a missing or incomplete plane. **Dust & scratches → Automatic** checks registration in 24 regions, then aligns a temporary infrared copy for the mask. If it cannot establish a consistent offset, manual repair remains available. Review the mask before saving a repaired copy. [Tests and limits](docs/bench/2026-12-14-infrared.md)
+
 ### Scan a strip
 
-In **Scan series…**, edit **Prefix** and **First number** and check up to three example names. **Start series** applies the changes to the current session. Each saved frame gets one RGB16 TIFF. Existing files, repair sidecars and reserved names are skipped. Preview scans consume no file numbers. Native infrared acquisition is still pending.
+In **Scan series…**, edit **Prefix** and **First number** and check up to three example names. **Start series** applies the changes to the current session. Each saved frame gets one RGB16 TIFF. Existing files, repair sidecars and reserved names are skipped. Preview scans consume no file numbers. To save a second image inside each TIFF, choose **Include infrared for every frame**.
 
 Supervise the reflecta and keep the film path clear. For a 35 mm color negative strip starting at index 0, **Scan series…** uses optical scans to locate the first image. It can advance up to two extra full frames across the leader and make fine adjustments totaling up to 240 motor steps per image. The series stops for inspection if alignment or transport is uncertain.
 
@@ -120,6 +126,8 @@ For an Epson film holder, use `silvercraft --device <location> scan-epson-v850 <
 For a [paper photo](#scan-a-paper-photo), use `silvercraft --device <location> scan-epson-print <new.tiff>` or call `scan_epson_print` with `filename` and `location`. The print command uses the fixed 300 ppi field. It takes no resolution argument.
 
 For a slide, use `silvercraft --device <location> scan-rps10m <new.tiff> --mounted-slide --ppi 1250 --exposure-percent 125`. MCP exposes `scan_current_frame` with `mounted_slide`, `resolution_ppi` and `exposure_percent`. Use `measure-frame <path>` to inspect original RGB16 values.
+
+To request infrared, append `--infrared` to `scan-rps10m <new.tiff>` or `scan-strip <folder> <prefix> <count>`. The corresponding MCP tools `scan_current_frame` and `scan_strip` accept `infrared: true`. The default is RGB only.
 
 For a supervised [strip run](#scan-a-strip) of three images, use `silvercraft --device <location> scan-strip <folder> Frame 3`. MCP uses `scan_strip` with `location`, `prefix` and either `count` or `until_stop: true`. The count refers to saved images. Locating and aligning frames can require additional scans and film movement.
 

@@ -8,6 +8,7 @@ pub(super) struct Setup {
     until_stopped: bool,
     prefix: String,
     first: u32,
+    pub(super) infrared: bool,
 }
 
 impl Default for Setup {
@@ -17,6 +18,7 @@ impl Default for Setup {
             until_stopped: false,
             prefix: String::new(),
             first: 1,
+            infrared: false,
         }
     }
 }
@@ -61,7 +63,7 @@ impl Setup {
             .collect()
     }
 
-    fn options(&mut self, ui: &mut egui::Ui) -> bool {
+    fn options(&mut self, ui: &mut egui::Ui, infrared_available: bool) -> bool {
         ui.spacing_mut().item_spacing.y = 7.0;
         ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.until_stopped, false, "Frame count");
@@ -78,6 +80,13 @@ impl Setup {
             ui.label("Only saved frames count. The film stays on the last requested frame.");
         }
         ui.separator();
+        if infrared_available {
+            ui.checkbox(&mut self.infrared, "Include infrared for every frame");
+            if self.infrared {
+                ui.small("Full frame · 1,250 ppi · Focus 1 · RGB16 and IR16 in one TIFF. Both planes are verified before advancing.");
+            }
+            ui.separator();
+        }
         ui.strong("File names");
         ui.horizontal_wrapped(|ui| {
             ui.label("Prefix");
@@ -91,7 +100,7 @@ impl Setup {
         let names = self.examples();
         match &names {
             Ok(names) => {
-                ui.small("Examples · One RGB16 TIFF per frame. Occupied numbers are skipped.");
+                ui.small("Examples · One TIFF per frame. Occupied numbers are skipped.");
                 for name in names {
                     ui.add(egui::Label::new(egui::RichText::new(name).monospace()).truncate())
                         .on_hover_text(name);
@@ -168,7 +177,12 @@ impl Workspace {
                     .id_salt("series-options")
                     .auto_shrink([false, true])
                     .max_height((size.y - 162.0).clamp(72.0, 540.0))
-                    .show(ui, |ui| setup.options(ui))
+                    .show(ui, |ui| {
+                        setup.options(
+                            ui,
+                            self.scanner.as_ref().is_some_and(|s| s.supports_infrared()),
+                        )
+                    })
                     .inner;
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -183,6 +197,7 @@ impl Workspace {
                 });
             });
         if start {
+            self.capture_infrared = setup.infrared;
             self.folder_settings.filename_prefix = setup.prefix;
             self.folder_settings.next_number = setup.first;
             self.start_series(ctx, (!setup.until_stopped).then_some(setup.count));

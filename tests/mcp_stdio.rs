@@ -94,6 +94,26 @@ fn discover_and_export_over_stdio() {
     let strip = tools.iter().find(|t| t["name"] == "scan_strip").unwrap();
     assert_eq!(strip["annotations"]["destructiveHint"], true);
     assert!(strip["description"].as_str().unwrap().contains("leader"));
+    for tool in tools {
+        let schema = &tool["inputSchema"];
+        let infrared = schema["properties"].get("infrared");
+        if matches!(
+            tool["name"].as_str(),
+            Some("scan_strip" | "scan_current_frame")
+        ) {
+            let field = infrared.expect("missing infrared option");
+            assert_eq!(field["type"], "boolean");
+            assert_eq!(field["default"], false);
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("infrared"))
+            );
+        } else {
+            assert!(infrared.is_none());
+        }
+    }
     for (offset, parameters) in [
         json!({"prefix":"strip"}),
         json!({"prefix":"strip","count":0}),
@@ -128,10 +148,42 @@ fn discover_and_export_over_stdio() {
             .unwrap()
             .contains("manual focus")
     );
+    // Explicit IR must reject incompatible choices before resolving the USB address.
+    for (offset, mut args) in [
+        json!({"mounted_slide":true}),
+        json!({"resolution_ppi":2500}),
+        json!({"exposure_percent":100}),
+        json!({"focus":2}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        args["location"] = json!("invalid-location");
+        args["filename"] = json!("unclaimed.tif");
+        args["infrared"] = json!(true);
+        send(json!({"jsonrpc":"2.0","id":offset+40,"method":"tools/call",
+            "params":{"name":"scan_current_frame","arguments":args}}));
+        let result = receive();
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        let reason = result["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!reason.contains("USB location"), "{reason}");
+    }
     // An invalid explicit address must never fall back to a real attached scanner.
     for (offset, (name, mut args)) in [
         ("inspect_scanner", json!({})),
         ("scan_current_frame", json!({"filename":"unclaimed.tif"})),
+        (
+            "scan_current_frame",
+            json!({"filename":"unclaimed.tif","infrared":true}),
+        ),
+        (
+            "scan_current_frame",
+            json!({"filename":"unclaimed.tif","infrared":false,"focus":2}),
+        ),
+        (
+            "scan_strip",
+            json!({"prefix":"strip","infrared":true,"count":1}),
+        ),
         (
             "scan_epson_holder",
             json!({"filename":"unclaimed.tif","resolution_ppi":600}),

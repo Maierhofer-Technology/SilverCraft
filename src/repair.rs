@@ -217,11 +217,31 @@ impl Recipe {
     }
 
     pub fn render(&self, source: &RawFrame) -> io::Result<Rendered> {
+        self.render_capture(source, None)
+    }
+
+    pub fn render_capture(
+        &self,
+        source: &RawFrame,
+        request: Option<&crate::recipes::Recipe>,
+    ) -> io::Result<Rendered> {
         self.validate(source)?;
         let width = source.width() as usize;
         let mut mask = vec![0; source.samples().len() / 3];
         if let (Some(sensitivity), Some(ir)) = (self.infrared(), source.infrared_samples()) {
-            detect(&mut mask, width, ir, sensitivity);
+            let aligned;
+            let working_ir = if request.is_some_and(crate::recipes::Recipe::native_infrared) {
+                aligned = crate::ir_alignment::for_mask(
+                    source.width(),
+                    source.height(),
+                    source.samples(),
+                    ir,
+                )?;
+                &aligned[..]
+            } else {
+                ir
+            };
+            detect(&mut mask, width, working_ir, sensitivity);
         }
         for edit in self.active() {
             if let Edit::Stroke {
