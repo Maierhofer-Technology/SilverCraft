@@ -201,12 +201,12 @@ impl Panel {
     }
 }
 
-fn output_dialog(path: &Path, folder: Option<&Path>, suffix: &str, title: &str) -> Option<PathBuf> {
+fn output_dialog(path: &Path, suffix: &str, title: &str) -> Option<PathBuf> {
     let name = path.file_stem()?.to_string_lossy();
     let mut dialog = rfd::FileDialog::new()
         .set_title(title)
         .add_filter("16-bit TIFF", &["tiff", "tif"]);
-    if let Some(folder) = folder {
+    if let Some(folder) = super::dialog_directory(path.parent()) {
         dialog = dialog.set_directory(folder);
     }
     let mut output = dialog
@@ -332,9 +332,13 @@ impl Workspace {
     }
 
     fn pair_ir(&mut self, ctx: &egui::Context, embedded: bool) {
+        if self.operation.is_some() {
+            return;
+        }
         let Some(path) = self.selected_path().map(Path::to_owned) else {
             return;
         };
+        let displayed = Arc::clone(&self.frame);
         let ir = if embedded {
             path.clone()
         } else {
@@ -347,21 +351,14 @@ impl Workspace {
             };
             file
         };
-        self.with_dialog_directory(
-            ctx,
-            path.parent().map(Path::to_owned),
-            move |tab, ctx, folder| {
-                let Some(output) =
-                    output_dialog(&path, folder, "rgbi", "Save a new RGB + IR archive")
-                else {
-                    return;
-                };
-                tab.start_operation(ctx, "Verifying the RGB and infrared planes…", move || {
-                    repair_io::pair_infrared(&path, &ir, &output)?;
-                    Ok(Operation::Paired(output))
-                });
-            },
-        );
+        // Keep both dialogs modal so the selected frame cannot change between them.
+        let Some(output) = output_dialog(&path, "rgbi", "Save a new RGB + IR archive") else {
+            return;
+        };
+        self.start_operation(ctx, "Verifying the RGB and infrared planes…", move || {
+            repair_io::pair_infrared_checked(&path, &ir, &output, &displayed)?;
+            Ok(Operation::Paired(output))
+        });
     }
 
     pub(super) fn save_repaired_copy(&mut self, ctx: &egui::Context) {
@@ -371,22 +368,14 @@ impl Workspace {
         let Some(path) = self.selected_path().map(Path::to_owned) else {
             return;
         };
+        let Some(output) = output_dialog(&path, "repaired", "Save repaired RGB16 copy") else {
+            return;
+        };
         let displayed = self.repair.recipe.clone();
-        self.with_dialog_directory(
-            ctx,
-            path.parent().map(Path::to_owned),
-            move |tab, ctx, folder| {
-                let Some(output) =
-                    output_dialog(&path, folder, "repaired", "Save repaired RGB16 copy")
-                else {
-                    return;
-                };
-                tab.start_operation(ctx, "Verifying the repaired copy…", move || {
-                    repair_io::export_checked(&path, &output, &displayed)?;
-                    Ok(Operation::RepairedCopy(output))
-                });
-            },
-        );
+        self.start_operation(ctx, "Verifying the repaired copy…", move || {
+            repair_io::export_checked(&path, &output, &displayed)?;
+            Ok(Operation::RepairedCopy(output))
+        });
     }
 
     fn history(&mut self, ctx: &egui::Context, redo: bool) {
