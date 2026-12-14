@@ -407,6 +407,7 @@ struct Workspace {
     loose_files: Vec<PathBuf>,
     source: FrameSource,
     operation: Option<Receiver<io::Result<Operation>>>,
+    opening_dialog: bool,
     series: Option<Arc<series::Control>>,
     series_setup: Option<series::Setup>,
     texture: TextureHandle,
@@ -519,6 +520,7 @@ impl Workspace {
             loose_files: Vec::new(),
             source: FrameSource::Empty,
             operation: None,
+            opening_dialog: false,
             series: None,
             series_setup: None,
             frame: Arc::new(frame),
@@ -640,6 +642,11 @@ impl Workspace {
     }
 
     fn refresh_project(&mut self) {
+        // Returning to a tab must not synchronously probe the same potentially
+        // disconnected folder its chooser is about to replace.
+        if self.opening_dialog {
+            return;
+        }
         if let Some(folder) = &self.folder {
             match project_frames(folder) {
                 Ok(files) => self.files = files,
@@ -664,6 +671,7 @@ impl Workspace {
         // Only the background operation waits for the probe. Return the
         // native dialog to the UI thread, preserving the status on cancel.
         let status = self.status.clone();
+        self.opening_dialog = true;
         self.start_operation(ctx, &status, move || {
             let folder = dialog_directory(Some(&hint)).map(Path::to_owned);
             Ok(Operation::ShowDialog(Box::new(move |tab, ctx| {
@@ -772,6 +780,14 @@ impl Workspace {
         });
     }
 
+    fn poll_tab(&mut self, ctx: &egui::Context, visible: bool) {
+        // Keep the result in its originating tab's channel until the user
+        // returns. Background scans and saves must still deliver their results.
+        if visible || !self.opening_dialog {
+            self.poll_operation(ctx);
+        }
+    }
+
     fn poll_operation(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.operation else { return };
         let result = match rx.try_recv() {
@@ -780,6 +796,7 @@ impl Workspace {
             Ok(result) => result,
         };
         self.operation = None;
+        self.opening_dialog = false;
         match result {
             Ok(Operation::ShowDialog(show)) => show(self, ctx),
             Ok(Operation::RepairReady(result)) => {
@@ -2526,11 +2543,14 @@ impl Workspace {
 impl eframe::App for SilverCraft {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.packages.poll();
-        for tab in &mut self.tabs {
-            tab.poll_operation(ui.ctx());
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            tab.poll_tab(ui.ctx(), index == self.active);
         }
         if ui.ctx().input(|input| input.viewport().close_requested())
-            && self.tabs.iter().any(|tab| tab.operation.is_some())
+            && self
+                .tabs
+                .iter()
+                .any(|tab| tab.operation.is_some() && !tab.opening_dialog)
         {
             self.tabs[self.active].status =
                 "An operation is still running. Wait for it to finish before closing SilverCraft."
@@ -2657,6 +2677,39 @@ mod tests {
         assert_eq!(tab.folder.as_ref(), Some(&missing));
         assert_eq!(tab.status, "Ready");
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn hidden_tabs_defer_only_their_own_dialog() {
+        let ctx = egui::Context::default();
+        let mut origin = Workspace::new(&ctx, settings::Preferences::default());
+        let mut other = Workspace::new(&ctx, settings::Preferences::default());
+        let (send, receive) = mpsc::channel();
+        origin.operation = Some(receive);
+        origin.opening_dialog = true;
+        let dialog = Operation::ShowDialog(Box::new(|tab, _| {
+            assert!(!tab.opening_dialog);
+            tab.folder = Some(PathBuf::from("chosen"));
+        }));
+        assert!(send.send(Ok(dialog)).is_ok());
+        origin.poll_tab(&ctx, false);
+        other.poll_tab(&ctx, true);
+        assert!(origin.operation.is_some());
+        assert!(origin.folder.is_none() && other.folder.is_none());
+
+        let (send, receive) = mpsc::channel();
+        other.operation = Some(receive);
+        assert!(
+            send.send(Err(io::Error::other("synthetic failure")))
+                .is_ok()
+        );
+        other.poll_tab(&ctx, false);
+        assert!(other.operation.is_none());
+        assert!(other.status.contains("synthetic failure"));
+        origin.poll_tab(&ctx, true);
+        assert!(origin.operation.is_none());
+        assert_eq!(origin.folder.as_deref(), Some(Path::new("chosen")));
+        assert!(other.folder.is_none());
     }
 
     #[test]
