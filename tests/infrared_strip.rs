@@ -273,3 +273,16 @@ fn unknown_ir_controls_preserve_rgb_but_never_downgrade_an_ir_request() {
         assert_eq!(control.completed(), 0);
     }
 }
+
+#[test]
+fn stop_during_registration_prevents_the_first_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let scanner = synthetic_scanner(root, "synthetic:10");
+    let control = Control::new(Some(2));
+    let outcome = scan_strip(&scanner, plan(root), &control, || control.request_stop()).unwrap();
+    assert!(matches!(outcome.stop, Some(Stop::Cancelled)));
+    assert_eq!(commands(root), ["identify"]);
+    assert_eq!(control.completed(), 0);
+    assert!(outcome.last_saved.is_none());
+}

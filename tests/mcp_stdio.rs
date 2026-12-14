@@ -94,6 +94,15 @@ fn discover_and_export_over_stdio() {
     let strip = tools.iter().find(|t| t["name"] == "scan_strip").unwrap();
     assert_eq!(strip["annotations"]["destructiveHint"], true);
     assert!(strip["description"].as_str().unwrap().contains("leader"));
+    // The cancellation token belongs to the request, never to the tool input.
+    let schema = &strip["inputSchema"];
+    assert_eq!(schema["required"], json!(["location", "prefix"]));
+    assert_eq!(schema["additionalProperties"], false);
+    let fields = schema["properties"].as_object().unwrap();
+    assert_eq!(fields.len(), 5);
+    for field in ["count", "infrared", "location", "prefix", "until_stop"] {
+        assert!(fields.contains_key(field), "{schema}");
+    }
     for tool in tools {
         let schema = &tool["inputSchema"];
         let infrared = schema["properties"].get("infrared");
@@ -231,6 +240,7 @@ fn discover_and_export_over_stdio() {
     }
     drop(outgoing);
     assert!(child.wait().unwrap().success());
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     let file = std::fs::File::open(directory.path().join("target.tiff")).unwrap();
     let mut decoder = tiff::decoder::Decoder::new(file).unwrap();
     let original = scanner_interface::replay_frame();
