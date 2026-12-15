@@ -21,6 +21,14 @@ pub(super) fn infrared_controls(executable: &Path) -> io::Result<Vec<u8>> {
     profile(executable, "--infrared-controls")
 }
 
+pub(super) fn overview_controls(executable: &Path) -> io::Result<Vec<u8>> {
+    profile(executable, "--holder-overview-controls")
+}
+
+pub(super) fn high_resolution_strip_controls(executable: &Path) -> io::Result<Vec<u8>> {
+    profile(executable, "--high-resolution-strip-controls")
+}
+
 fn profile(executable: &Path, flag: &str) -> io::Result<Vec<u8>> {
     run(
         Command::new(executable).arg(flag),
@@ -31,13 +39,16 @@ fn profile(executable: &Path, flag: &str) -> io::Result<Vec<u8>> {
 }
 
 fn epson_limits(settings: epson_v850::controls::Settings) -> io::Result<(u64, u64)> {
-    let profile = settings.profile()?;
+    Ok(profile_limits(settings.profile()?))
+}
+
+fn profile_limits(profile: epson_v850::controls::Profile) -> (u64, u64) {
     let area = profile.geometry;
     // Allow time for initialization, readback and the pipe in addition to scanning.
-    Ok((
+    (
         profile.field.scan_timeout_secs() + 90,
         u64::from(area.width) * u64::from(area.height) * 6,
-    ))
+    )
 }
 
 pub(super) fn exchange_epson(
@@ -54,6 +65,12 @@ pub(super) fn exchange_epson(
             ..Default::default()
         })?,
         EpsonCommand::CaptureConfigured { settings } => epson_limits(settings)?,
+        EpsonCommand::CaptureHolderOverview { resolution_ppi } => profile_limits(
+            epson_v850::controls::holder_overview_profiles()
+                .into_iter()
+                .find(|p| p.resolution_ppi == resolution_ppi)
+                .ok_or_else(super::unsupported_scanner_operation)?,
+        ),
     };
     run(
         &mut Command::new(executable),
@@ -67,6 +84,13 @@ pub(super) fn exchange(executable: &Path, request: &Request<'_>) -> io::Result<V
     let mut input = serde_json::to_vec(request).map_err(io::Error::other)?;
     input.push(b'\n');
     let (timeout, limit) = match request.operation {
+        Operation::CaptureHighResolutionStrip {
+            expected_index,
+            focus,
+        } => {
+            reflecta_rps10m::worker::validate_high_resolution_strip(expected_index, focus)?;
+            (360, HEADER_BYTES + 7101 * 4784 * 6)
+        }
         Operation::CaptureInfraredStrip => (240, HEADER_BYTES + 1775 * 1196 * 8),
         Operation::Capture { .. } | Operation::CaptureMounted => {
             (240, HEADER_BYTES + CAPTURE_BYTES)

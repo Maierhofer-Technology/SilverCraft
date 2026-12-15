@@ -100,8 +100,13 @@ jobs:
             --dir "$downloaded" "${download_args[@]}"
 
           export TZ=UTC SOURCE_DATE_EPOCH=946684800
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends nsis
+          # Only Ubuntu archives are needed. Unrelated runner feeds can reject access.
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [[ ! -s "$sources" ]]; then sources=/etc/apt/sources.list; fi
+          test -s "$sources"
+          apt_sources=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          sudo apt-get "${apt_sources[@]}" update -qq
+          sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends nsis
           version="${GITHUB_REF_NAME#v}"
           for target in "${targets[@]}"; do
             artifact="silvercraft-$target"

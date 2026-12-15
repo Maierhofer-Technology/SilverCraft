@@ -9,13 +9,13 @@ use silvercraft::{
     ScanOptions, ScannerCandidate, ScannerSelection,
     driver_packages::{Driver, Package, Store},
     recipes::read_tiff_request,
-    series::{Control, Plan, Stop, scan_strip},
+    series::{Control, FilmCheck, Plan, Stop, scan_strip},
 };
 use std::{fmt::Write as _, fs, path::Path};
 
 // Each case installs and immediately launches a new executable. A concurrent
 // fork in the same test process can briefly hold another case's writable file
-// descriptor before exec, causing ETXTBSY on Linux. Serialize only these four
+// descriptor before exec, causing ETXTBSY on Linux. Serialize only these
 // fixtures. Keep every worker request and the no-replay assertions unchanged.
 static WORKER_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -262,6 +262,53 @@ fn two_infrared_frames_require_a_verified_first_archive_before_the_only_advance(
             assert!(!second.exists());
         }
     }
+}
+
+#[test]
+fn clear_film_after_an_ir_frame_preserves_the_archive_and_stops_transport() {
+    let _fixture = WORKER_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let folder = root.join("synthetic");
+    fs::create_dir(&folder).unwrap();
+    let scanner = synthetic_scanner(root, "synthetic:11");
+    let (rgb, ir) = synthetic_frame();
+    reply(root, &rgb, Some(&ir), 0, 0);
+    let clear = [26_000u16, 11_000, 6_000].repeat(PIXELS);
+    reply(root, &clear, Some(&ir), 1, 1);
+    let first = folder.join("Synthetic - 001.tiff");
+    let verified = root.join("verified-first");
+    let control = Control::new(None);
+    let outcome = scan_strip(&scanner, plan(&folder), &control, || {
+        if control.completed() == 1 && !verified.exists() {
+            assert_archive(&first, &rgb, &ir);
+            fs::write(&verified, b"verified").unwrap();
+        }
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            outcome.stop,
+            Some(Stop::CheckFilm(FilmCheck::ClearFilm { index: 1 }))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        serde_json::to_value(&outcome.stop).unwrap(),
+        json!({"check_film":{"reason":"clear_film","index":1}})
+    );
+    assert_eq!(
+        commands(root),
+        [
+            "capture_infrared_strip",
+            "advance_from",
+            "capture_infrared_strip"
+        ]
+    );
+    assert_eq!(control.completed(), 1);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    assert_archive(&first, &rgb, &ir);
+    assert_eq!(outcome.last_saved, Some((first, 1)));
 }
 
 #[test]

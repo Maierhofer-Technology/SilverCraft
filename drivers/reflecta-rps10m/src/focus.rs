@@ -39,6 +39,13 @@ pub(crate) fn read_status(usb: &mut impl Transport) -> io::Result<FocusStatus> {
     FocusStatus::from_loaded(&read_film_status(usb)?)
 }
 
+/// Issue a single absolute setting after the caller validates position
+/// and gate. Each capture path checks the appropriate readback afterward.
+pub(crate) fn request_absolute(usb: &mut impl Transport, position: u8) -> io::Result<()> {
+    write_command_data(usb, 0xd1, &[0x10, position, 0, 0])?;
+    wait_until_ready(usb)
+}
+
 /// Shared by standalone and capture paths. Exactly one absolute request is issued.
 pub(crate) fn set_and_verify(
     usb: &mut impl Transport,
@@ -55,8 +62,7 @@ pub(crate) fn set_and_verify(
         ));
     }
     let result = (|| {
-        write_command_data(usb, 0xd1, &[0x10, position, 0, 0])?;
-        wait_until_ready(usb)?;
+        request_absolute(usb, position)?;
         let after = read_status(usb)?;
         if after.current != position || before.relative_index != after.relative_index {
             return Err(io::Error::other(format!(

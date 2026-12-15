@@ -4,7 +4,7 @@ use epson_v850::{
 };
 use std::{io, process::ExitCode};
 
-const USAGE: &str = "Usage: silvercraft-epson-v850 [--version | --protocol | --capabilities | --capture-controls | --plan SOURCE POLARITY X_UM Y_UM WIDTH_UM HEIGHT_UM PPI CHANNELS]\nSOURCE: reflective, 35mm-strip, 35mm-slide, 120, 4x5, film-guide, fluid-mount\nPOLARITY: positive, negative (use positive for reflective)\nCHANNELS: rgb16, rgb-ir16\nWith no arguments, read one protocol 1 JSON request from stdin.";
+const USAGE: &str = "Usage: silvercraft-epson-v850 [--version | --protocol | --capabilities | --capture-controls | --holder-overview-controls | --plan SOURCE POLARITY X_UM Y_UM WIDTH_UM HEIGHT_UM PPI CHANNELS]\nSOURCE: reflective, 35mm-strip, 35mm-slide, 120, 4x5, film-guide, fluid-mount\nPOLARITY: positive, negative (use positive for reflective)\nCHANNELS: rgb16, rgb-ir16\nWith no arguments, read one protocol 1 JSON request from stdin.";
 
 fn describe_plan(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [source, polarity, x, y, width, height, ppi, channels] = args else {
@@ -75,6 +75,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "--version" => println!("{}", env!("CARGO_PKG_VERSION")),
         "--protocol" => println!("{WORKER_PROTOCOL}"),
         "--capture-controls" => println!("{}", serde_json::to_string(&controls::capabilities())?),
+        "--holder-overview-controls" => println!(
+            "{}",
+            serde_json::to_string(&controls::holder_overview_profiles())?
+        ),
         "--capabilities" => println!(
             r#"{{"driver":"epson-v850","offline_planning":true,"capture_verified":false,"infrared_verified":false,"holder_rgb16_ppi":{},"reflective_rgb16_ppi":{}}}"#,
             serde_json::to_string(HOLDER_RESOLUTIONS)?,

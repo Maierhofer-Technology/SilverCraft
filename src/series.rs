@@ -4,7 +4,7 @@ use crate::{
     Carrier, FilmDirection, FilmMove, ScanFocusReport, ScanOptions, ScannerSelection,
     naming::CapturePath,
 };
-use reflecta_rps10m::worker::{is_post_capture_busy, settled_strip_index};
+use reflecta_rps10m::worker::{is_post_capture_busy, possible_strip_end, settled_strip_index};
 use serde::Serialize;
 use std::{
     io,
@@ -32,6 +32,7 @@ pub struct Control {
     stop: AtomicBool,
     stop_signal: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     started: AtomicBool,
+    end_observed: AtomicBool,
     activity: std::sync::Mutex<String>,
 }
 
@@ -39,7 +40,74 @@ pub struct Control {
 #[serde(rename_all = "snake_case")]
 pub enum Stop {
     Cancelled,
+    CheckFilm(FilmCheck),
     Failed(String),
+}
+
+/// An observation that needs the operator's attention. A scanner index is a
+/// transport position, never a count of the exposures left on the strip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum FilmCheck {
+    PossibleEnd {
+        index: u8,
+    },
+    ClearFilm {
+        index: u8,
+    },
+    EmptyGate {
+        expected_index: Option<u8>,
+    },
+    ExitGate {
+        expected_index: Option<u8>,
+    },
+    AdvanceUnconfirmed {
+        from: u8,
+        expected: u8,
+        observed: u8,
+    },
+    PositionChanged {
+        expected: u8,
+        observed: u8,
+    },
+}
+
+impl std::fmt::Display for FilmCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::PossibleEnd { index } => write!(
+                f,
+                "Possible end of the strip at index {index}. No further movement requested. Check the last frame before continuing."
+            ),
+            Self::ClearFilm { index } => write!(
+                f,
+                "Clear film at index {index}. Check for a blank exposure or the end of the strip before moving."
+            ),
+            Self::EmptyGate { expected_index } | Self::ExitGate { expected_index } => {
+                f.write_str(if matches!(self, Self::EmptyGate { .. }) {
+                    "The gate is empty"
+                } else {
+                    "Film detected at the exit"
+                })?;
+                if let Some(index) = expected_index {
+                    write!(f, " where strip index {index} was expected")?;
+                }
+                f.write_str(". Check the strip and the last saved frame before continuing.")
+            }
+            Self::AdvanceUnconfirmed {
+                from,
+                expected,
+                observed,
+            } => write!(
+                f,
+                "Advance from index {from} unconfirmed. Expected {expected}, observed {observed}. Check for the strip end or a transport problem before moving again."
+            ),
+            Self::PositionChanged { expected, observed } => write!(
+                f,
+                "Expected strip index {expected}, observed {observed}. Check the film position before continuing."
+            ),
+        }
+    }
 }
 
 /// Only a completed, requested frame count is a confirmed success. A stationary
@@ -59,6 +127,7 @@ impl Control {
             stop: AtomicBool::new(false),
             stop_signal: None,
             started: AtomicBool::new(false),
+            end_observed: AtomicBool::new(false),
             activity: Default::default(),
         }
     }
@@ -97,6 +166,22 @@ impl Control {
         self.stop.store(true, Ordering::Relaxed);
     }
 
+    // An end signal may only appear in the movement receipt. A later
+    // normal reading permits saving this frame, never another movement.
+    fn observe_end(&self, status: &[u8; 8]) {
+        if possible_strip_end(status) {
+            self.end_observed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn check_motion(&self, status: &[u8; 8], index: u8) -> Result<(), Stop> {
+        self.observe_end(status);
+        if self.end_observed.load(Ordering::Relaxed) {
+            return Err(Stop::CheckFilm(FilmCheck::PossibleEnd { index }));
+        }
+        self.check()
+    }
+
     fn check(&self) -> Result<(), Stop> {
         if self.stop_requested() {
             Err(Stop::Cancelled)
@@ -114,6 +199,12 @@ pub fn scan_strip(
     control: &Control,
     progress: impl FnMut(),
 ) -> io::Result<Outcome> {
+    if plan.options.resolution_ppi != 1250 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Choose 1250 ppi for a strip series. High-resolution scans require a stationary frame.",
+        ));
+    }
     if scanner.carrier != Carrier::FilmStrip
         || !scanner.capabilities.capture
         || !scanner.capabilities.frame_transport
@@ -133,7 +224,9 @@ pub fn scan_strip(
     let _session = crate::DEVICE_OPERATIONS.claim_series(&scanner.location)?;
     let result = plan.run_checked(
         control,
-        |path, index, refresh| registered_capture(scanner, &recipe, control, path, index, refresh),
+        |path, status, refresh| {
+            registered_capture(scanner, &recipe, control, path, status, refresh)
+        },
         || scanner.film_status(),
         |index| scanner.advance_from(index),
         progress,
@@ -153,13 +246,14 @@ fn registered_capture(
     recipe: &crate::recipes::Recipe,
     control: &Control,
     path: &Path,
-    mut index: u8,
+    initial_status: [u8; 8],
     refresh: &mut impl FnMut(),
 ) -> Result<(Option<ScanFocusReport>, u8), Stop> {
     use crate::{
         alignment::{Action, Alignment},
         registration,
     };
+    let mut index = initial_status[2];
     let mut alignment = Alignment::new(index == 0 && control.completed() == 0);
     let output = crate::prepare_output(path).map_err(failed)?;
     loop {
@@ -186,10 +280,11 @@ fn registered_capture(
         }
         let frame = &capture.frame;
         let gate = registration::assess(frame.width(), frame.height(), frame.samples());
-        let action = alignment.observe(gate).map_err(|why| {
-            Stop::Failed(format!(
+        let action = alignment.observe(gate).map_err(|why| match gate {
+            registration::Gate::ClearBase => Stop::CheckFilm(FilmCheck::ClearFilm { index }),
+            _ => Stop::Failed(format!(
                 "Strip index {index}. {why} No further motion requested."
-            ))
+            )),
         })?;
         if action == Action::Save {
             control.set_activity("Verifying TIFF");
@@ -226,7 +321,7 @@ fn registered_capture(
             scanner.film_status()
         })?;
         check_position(status, Some(index))?;
-        control.check()?;
+        control.check_motion(&status, index)?;
         match action {
             Action::SkipLeader => {
                 control.set_activity("Advancing past clear leader");
@@ -235,7 +330,12 @@ fn registered_capture(
                 let next = index
                     .checked_add(1)
                     .ok_or_else(|| Stop::Failed("No next position.".into()))?;
-                confirm_advance(scanner.advance_from(index).map_err(failed)?, index, next)?;
+                confirm_advance(
+                    control,
+                    scanner.advance_from(index).map_err(failed)?,
+                    index,
+                    next,
+                )?;
                 index = next;
             }
             Action::Forward(steps) => {
@@ -252,12 +352,14 @@ fn registered_capture(
                         },
                     )
                     .map_err(failed)?;
-                confirm_advance(step, index, index)?;
+                confirm_advance(control, step, index, index)?;
             }
             Action::Save => unreachable!(),
         }
         control.check()?;
-        check_position(scanner.film_status().map_err(status_failure)?, Some(index))?;
+        let current = scanner.film_status().map_err(status_failure)?;
+        check_position(current, Some(index))?;
+        control.observe_end(&current);
     }
 }
 
@@ -281,9 +383,9 @@ impl Plan<'_> {
     ) -> io::Result<Outcome> {
         self.run_checked(
             control,
-            |path, index, _| {
+            |path, status, _| {
                 capture(path)
-                    .map(|report| (report, index))
+                    .map(|report| (report, status[2]))
                     .map_err(|error| Stop::Failed(format!("Capture failed. {error}")))
             },
             read_status,
@@ -295,7 +397,7 @@ impl Plan<'_> {
     fn run_checked<P: FnMut()>(
         &self,
         control: &Control,
-        mut capture: impl FnMut(&Path, u8, &mut P) -> Result<(Option<ScanFocusReport>, u8), Stop>,
+        mut capture: impl FnMut(&Path, [u8; 8], &mut P) -> Result<(Option<ScanFocusReport>, u8), Stop>,
         mut read_status: impl FnMut() -> io::Result<[u8; 8]>,
         mut advance: impl FnMut(u8) -> io::Result<FilmMove>,
         mut progress: P,
@@ -320,10 +422,12 @@ impl Plan<'_> {
             let mut expected = None;
             loop {
                 control.check()?;
-                let index = check_position(read_status().map_err(status_failure)?, expected)?;
+                let initial = read_status().map_err(status_failure)?;
+                check_position(initial, expected)?;
+                control.observe_end(&initial);
                 control.check()?;
                 let (reservation, number) = destination;
-                let (report, index) = capture(&reservation.0, index, &mut progress)?;
+                let (report, index) = capture(&reservation.0, initial, &mut progress)?;
                 outcome.last_saved = Some((reservation.0.clone(), number));
                 drop(reservation);
                 control.completed.fetch_add(1, Ordering::Relaxed);
@@ -356,14 +460,14 @@ impl Plan<'_> {
                 let Some((target, next_index)) = next else {
                     return Ok(());
                 };
+                control.check_motion(&status, index)?;
                 destination = target;
-                control.check()?;
                 let step = advance(index).map_err(|error| {
                     Stop::Failed(format!(
                         "Film advance failed. Inspect the film position before continuing. {error}"
                     ))
                 })?;
-                confirm_advance(step, index, next_index)?;
+                confirm_advance(control, step, index, next_index)?;
                 expected = Some(next_index);
             }
         };
@@ -391,29 +495,63 @@ fn check_focus(requested: Option<u8>, report: Option<ScanFocusReport>) -> Result
     }
 }
 
+fn read_position(status: [u8; 8], expected: Option<u8>) -> Result<u8, Stop> {
+    let Some(index) = settled_strip_index(&status) else {
+        return Err(match Carrier::from_gate(status) {
+            Carrier::Empty => Stop::CheckFilm(FilmCheck::EmptyGate {
+                expected_index: expected,
+            }),
+            Carrier::ExitGate => Stop::CheckFilm(FilmCheck::ExitGate {
+                expected_index: expected,
+            }),
+            Carrier::RestartRequired => Stop::Failed(
+                "Scanner fault (0x4d). When idle, clear the left exit before restarting. The scanner can eject the strip. Reload and verify alignment.".into(),
+            ),
+            _ => Stop::Failed(
+                "No settled strip detected. Inspect the gate and refresh the film status.".into(),
+            ),
+        });
+    };
+    Ok(index)
+}
+
 fn check_position(status: [u8; 8], expected: Option<u8>) -> Result<u8, Stop> {
-    let index = settled_strip_index(&status).ok_or_else(|| {
-        Stop::Failed("No settled strip detected. The strip may have ended. Inspect the gate and refresh the film status.".into())
-    })?;
+    let index = read_position(status, expected)?;
     if let Some(expected) = expected
         && expected != index
     {
-        return Err(Stop::Failed(format!(
-            "Expected strip index {expected}, received {index}. Inspect the film position."
-        )));
+        return Err(Stop::CheckFilm(FilmCheck::PositionChanged {
+            expected,
+            observed: index,
+        }));
     }
     Ok(index)
 }
 
-fn confirm_advance(step: FilmMove, from: u8, to: u8) -> Result<(), Stop> {
+fn confirm_advance(control: &Control, step: FilmMove, from: u8, to: u8) -> Result<(), Stop> {
     if !matches!(step.direction, FilmDirection::Next)
-        || !step.expected_index_reported
         || settled_strip_index(&step.status_before) != Some(from)
-        || settled_strip_index(&step.status_after) != Some(to)
     {
         return Err(Stop::Failed(format!(
-            "Could not confirm the step from index {from} to {to}. The strip may have ended. Inspect the film gate before continuing."
+            "The movement receipt does not match the request at strip index {from}. Inspect the gate before continuing."
         )));
+    }
+    let observed = read_position(step.status_after, Some(to))?;
+    control.observe_end(&step.status_after);
+    if !step.expected_index_reported || observed != to {
+        // A fine adjustment must keep the same index. Its direction and
+        // distance are verified optically on the next exposure.
+        return Err(if from == to {
+            Stop::Failed(format!(
+                "Fine positioning at index {from} unconfirmed. Inspect the film gate."
+            ))
+        } else {
+            Stop::CheckFilm(FilmCheck::AdvanceUnconfirmed {
+                from,
+                expected: to,
+                observed,
+            })
+        });
     }
     Ok(())
 }
@@ -483,6 +621,77 @@ mod tests {
     }
 
     #[test]
+    fn last_image_is_saved_before_automatic_transport_stops_on_either_reading() {
+        for (index, total, before, after) in [
+            (4, None, true, true),
+            (5, Some(3), false, true),
+            (5, None, true, false),
+            (4, Some(1), true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let control = Control::new(total);
+            let mut readings = [before, after].into_iter();
+            let result = plan(dir.path())
+                .run(
+                    &control,
+                    save,
+                    || {
+                        let flags = if readings.next().unwrap() { 0x35 } else { 0x15 };
+                        Ok([0, 0, index, 0, 30, 0, flags, 0])
+                    },
+                    |_| panic!("never advance past the last image"),
+                    || {},
+                )
+                .unwrap();
+            assert_eq!(control.completed(), 1);
+            assert!(result.last_saved.unwrap().0.is_file());
+            if total == Some(1) {
+                assert!(result.stop.is_none());
+            } else {
+                assert!(
+                    matches!(result.stop,Some(Stop::CheckFilm(FilmCheck::PossibleEnd {index: n})) if n == index)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transient_end_in_advance_receipt_allows_the_frame_but_no_more_motion() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = Control::new(None);
+        let mut positions = [2, 2, 3, 3].into_iter();
+        let outcome = plan(dir.path())
+            .run(
+                &control,
+                save,
+                || Ok(status(positions.next().unwrap())),
+                |from| {
+                    assert_eq!(from, 2);
+                    let mut receipt = step(2, 3);
+                    receipt.status_after = [0, 0, 3, 0, 30, 0, 0x35, 0];
+                    Ok(receipt)
+                },
+                || {},
+            )
+            .unwrap();
+        assert_eq!(control.completed(), 2);
+        assert!(matches!(
+            outcome.stop,
+            Some(Stop::CheckFilm(FilmCheck::PossibleEnd { index: 3 }))
+        ));
+    }
+
+    #[test]
+    fn transient_end_during_alignment_prevents_another_correction() {
+        let control = Control::new(None);
+        control.observe_end(&[0, 0, 4, 0, 30, 0, 0x35, 0]);
+        assert!(matches!(
+            control.check_motion(&status(4), 4),
+            Err(Stop::CheckFilm(FilmCheck::PossibleEnd { index: 4 }))
+        ));
+    }
+
+    #[test]
     fn one_verified_frame_needs_no_transport_even_at_the_last_index() {
         let dir = tempfile::tempdir().unwrap();
         let mut plan = plan(dir.path());
@@ -497,6 +706,7 @@ mod tests {
                         requested: 7,
                         before_scan: 7,
                         after_scan: Some(7),
+                        same_strip_index: true,
                         matched_before_and_after: true,
                         warning: None,
                     }))
@@ -590,9 +800,14 @@ mod tests {
             .unwrap();
         assert_eq!(moves, 49);
         assert_eq!(control.completed(), 49);
-        assert!(
-            matches!(outcome.stop, Some(Stop::Failed(text)) if text.contains("may have ended"))
-        );
+        assert!(matches!(
+            outcome.stop,
+            Some(Stop::CheckFilm(FilmCheck::AdvanceUnconfirmed {
+                from: 48,
+                expected: 49,
+                observed: 48
+            }))
+        ));
         assert_eq!(
             fs::read(outcome.last_saved.unwrap().0).unwrap(),
             b"synthetic"
@@ -706,7 +921,21 @@ mod tests {
                     || {},
                 )
                 .unwrap();
-            assert!(matches!(outcome.stop, Some(Stop::Failed(_))));
+            match invalid {
+                EMPTY_STATUS => assert!(matches!(
+                    outcome.stop,
+                    Some(Stop::CheckFilm(FilmCheck::EmptyGate {
+                        expected_index: None
+                    }))
+                )),
+                LEFT_EXIT_STATUS => assert!(matches!(
+                    outcome.stop,
+                    Some(Stop::CheckFilm(FilmCheck::ExitGate {
+                        expected_index: None
+                    }))
+                )),
+                _ => assert!(matches!(outcome.stop, Some(Stop::Failed(_)))),
+            }
             assert!(outcome.last_saved.is_none());
         }
         for after in [status(9), EMPTY_STATUS, LEFT_EXIT_STATUS] {
@@ -721,7 +950,19 @@ mod tests {
                     || {},
                 )
                 .unwrap();
-            assert!(matches!(outcome.stop, Some(Stop::Failed(_))));
+            let reason = match after {
+                EMPTY_STATUS => FilmCheck::EmptyGate {
+                    expected_index: Some(8),
+                },
+                LEFT_EXIT_STATUS => FilmCheck::ExitGate {
+                    expected_index: Some(8),
+                },
+                _ => FilmCheck::PositionChanged {
+                    expected: 8,
+                    observed: 9,
+                },
+            };
+            assert!(matches!(outcome.stop, Some(Stop::CheckFilm(check)) if check == reason));
             assert_eq!(
                 fs::read(outcome.last_saved.unwrap().0).unwrap(),
                 b"synthetic"
@@ -749,6 +990,22 @@ mod tests {
             }),
         ] {
             let dir = tempfile::tempdir().unwrap();
+            let expected_check = match &receipt {
+                Ok(step) if step.status_after == LEFT_EXIT_STATUS => Some(FilmCheck::ExitGate {
+                    expected_index: Some(1),
+                }),
+                Ok(step)
+                    if step.status_before == status(0)
+                        && matches!(step.direction, FilmDirection::Next) =>
+                {
+                    Some(FilmCheck::AdvanceUnconfirmed {
+                        from: 0,
+                        expected: 1,
+                        observed: step.status_after[2],
+                    })
+                }
+                _ => None,
+            };
             let mut once = Some(receipt);
             let mut reads = 0;
             let outcome = plan(dir.path())
@@ -765,7 +1022,12 @@ mod tests {
                 .unwrap();
             assert_eq!(reads, 2);
             assert!(once.is_none());
-            assert!(matches!(outcome.stop, Some(Stop::Failed(_))));
+            match expected_check {
+                Some(reason) => {
+                    assert!(matches!(outcome.stop, Some(Stop::CheckFilm(check)) if check == reason))
+                }
+                None => assert!(matches!(outcome.stop, Some(Stop::Failed(_)))),
+            }
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
     }
@@ -785,7 +1047,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(control.completed(), 1);
-        assert!(matches!(outcome.stop, Some(Stop::Failed(message)) if message.contains("index 3")));
+        assert!(matches!(
+            outcome.stop,
+            Some(Stop::CheckFilm(FilmCheck::PositionChanged {
+                expected: 3,
+                observed: 4
+            }))
+        ));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -857,6 +1125,7 @@ mod tests {
                             requested: 7,
                             before_scan: 7,
                             after_scan: Some(if scenario == 2 { 9 } else { 7 }),
+                            same_strip_index: true,
                             matched_before_and_after: scenario != 2,
                             warning: (scenario == 3).then(|| "Release warning".into()),
                         }))

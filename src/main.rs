@@ -13,6 +13,13 @@ const USAGE: &str = "SilverCraft
   silvercraft install-epson-driver        Install or update the Epson V850 capture driver
   silvercraft scan-epson-v850 <new.tif> [--ppi 150|300|600|1200|2400|3200|4800|6400]
                                            Scan the Epson holder (center crop at 3200 ppi and above)
+  silvercraft scan-epson-overview <new.tif> --ppi 150|300
+                                           Archive the full measured dry-holder area
+  silvercraft inspect-slides <overview.tif>
+  silvercraft inspect-negatives <overview.tif>
+  silvercraft export-negatives <overview.tif> <folder> <prefix> <first> <auto|1,2,3>
+  silvercraft export-slides <overview.tif> <folder> <prefix> <first> <auto|3,5,8,10>
+                                           Split a 12-slide overview into numbered RGB16 TIFFs
   silvercraft scan-epson-print <new.tif>   Scan a print at 300 ppi as a verified RGB16 TIFF
                                            Remove the film holder and fit the white document mat.
                                            Place the print face down in portrait orientation
@@ -21,6 +28,8 @@ const USAGE: &str = "SilverCraft
   silvercraft scan-rps10m <new.tif> [--focus 1..30] [--infrared]
                                            Scan a strip frame at 1250 ppi. Infrared adds a
                                            second TIFF image and requires focus 1.
+  silvercraft scan-rps10m <new.tif> --ppi 5000 --focus 1|8
+                                           Single RGB strip frame at the verified starting gate
   silvercraft scan-rps10m <new.tif> --mounted-slide [--ppi <ppi>] [--exposure-percent 100|125]
                                            Scan a mounted slide without strip controls
   silvercraft measure-frame <frame.tif>    Report original RGB16 levels and endpoint counts
@@ -159,6 +168,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "scan-rps10m"
                         | "scan-strip"
                         | "scan-epson-v850"
+                        | "scan-epson-overview"
                         | "scan-epson-print"
                         | "move-rps10m"
                         | "focus-rps10m"
@@ -220,6 +230,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "{}",
                 serde_json::json!({"completed":control.completed(), "outcome":outcome})
             );
+            if let Some(silvercraft::series::Stop::CheckFilm(check)) = outcome.stop {
+                return Err(check.to_string().into());
+            }
             if outcome.stop.is_some() {
                 return Err("Series stopped. Inspect the film position before continuing.".into());
             }
@@ -251,6 +264,66 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [command, paths @ ..] if command == OsStr::new("view") && !paths.is_empty() => {
             desktop::launch(paths.iter().map(PathBuf::from).collect(), None)?
+        }
+        [command, path, flag, ppi]
+            if command == OsStr::new("scan-epson-overview") && flag == OsStr::new("--ppi") =>
+        {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::scan_epson_overview_at(
+                    location,
+                    Path::new(path),
+                    dimension(ppi)?
+                )?)?
+            );
+        }
+        [command, path] if command == OsStr::new("inspect-slides") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::holder::inspect_slides(Path::new(
+                    path
+                ))?)?
+            );
+        }
+        [command, path] if command == OsStr::new("inspect-negatives") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&silvercraft::holder::inspect_negatives(Path::new(
+                    path
+                ))?)?
+            );
+        }
+        [command, path, folder, prefix, first, selection]
+            if command == OsStr::new("export-slides")
+                || command == OsStr::new("export-negatives") =>
+        {
+            let numbers = match selection.to_str() {
+                Some("auto") => None,
+                Some(list) => Some(
+                    list.split(',')
+                        .map(str::parse::<u32>)
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                None => return Err("Supply auto or a list of slide numbers.".into()),
+            };
+            use silvercraft::holder::templates::Layout;
+            let layout = if command == OsStr::new("export-slides") {
+                Layout::Slides
+            } else {
+                Layout::Negatives
+            };
+            let outcome = silvercraft::holder::export_layout(
+                Path::new(path),
+                Path::new(folder),
+                prefix.to_str().ok_or("Supply a valid filename prefix.")?,
+                dimension(first)?,
+                layout,
+                numbers.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+            if let Some(error) = outcome.stop {
+                return Err(error.into());
+            }
         }
         [command, path] if command == OsStr::new("scan-epson-print") => println!(
             "{}",

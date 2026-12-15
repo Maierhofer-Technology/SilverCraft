@@ -67,6 +67,16 @@ The reflecta supports [native RGB + infrared on a strip](#infrared-on-a-film-str
 
 For a mounted positive, remove the strip first and insert the slide in the front slot. Refresh the film status. At 1,250 ppi you can choose [100% or 125% relative RGB exposure](docs/bench/2026-12-14-slides.md). The brighter setting can clip highlights. Both 2,500 and 5,000 ppi use 100%. The 5,000 ppi test returned 7,101 × 4,784 pixels in about four minutes. The displayed sampling rate is independent of optical resolving power.
 
+### Compare focus
+
+With a scan folder selected, open **Compare focus** and choose the same detail for both samples. Scan A and B without moving the film. Inspect them side by side at the same scale and save your choice with **Use A** or **Use B**. On the Epson, set the holder height manually and record the marking. A smaller area saves a software crop after the entire field has been read.
+
+The [5,000 ppi strip comparison](docs/bench/2026-12-15.md#stationary-strip-focus-comparison) requires reflecta driver 0.3.0 or later and the measured initial state at index 0. Choose focus 1 or 8 at 100% exposure. Each full RGB16 image takes about 195 MiB and four and a half minutes. Series and infrared use 1,250 ppi.
+
+### Export individual slides or negatives
+
+With Epson driver 0.3.0 or later, remove the white mat and align the dry holder. Use **Film holders → Scan holder…** at 150 or 300 ppi. After saving the overview, choose the [twelve-slide or three-strip layout](docs/bench/2026-12-15.md#epson-dry-holder-fields). Review the selections and margins. For 35 mm color negatives, choose detected frames to split a strip or select whole lanes manually. Confirm the layout and export one numbered RGB16 TIFF per selection. Each crop preserves the original orientation and overview resolution.
+
 ### Scan a paper photo
 
 On the Epson, choose **Capture → Scan source → Paper photo**. This option requires a package with the [reflective profile](docs/bench/2026-12-14-recipes.md#reflective-paper-photo) introduced in 0.2.0-dev.4. The fixed field starts at the marked corner of the glass and covers 113.79 × 165.27 mm. A full capture produces a 1,344 × 1,952 RGB16 TIFF at 300 ppi.

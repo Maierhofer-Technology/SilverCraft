@@ -149,10 +149,10 @@ jobs:
             jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)]')
           if [[ "$(jq length <<< "$matching")" == 0 ]]; then
             notes=$(printf '%s\n\n' \
-              'This protocol 1 worker adds native RGB16 acquisition for the Epson Perfection V850 Pro. Update SilverCraft to a version with Epson capture controls, install the Epson package in **Settings → Drivers**, then reconnect the scanner.' \
-              'The standard dry-holder area is available at 150, 300, 600, 1,200 and 2,400 ppi. The 3,200, 4,800 and 6,400 ppi profiles capture only the center 36.58 × 24.38 mm. Check the preview before scanning.' \
-              'For paper photos, remove the holder, fit the white document mat and place the print face down in portrait orientation at the marked corner. The 300 ppi field covers 113.79 × 165.27 mm.' \
-              'Physical tests covered one GT-X980 with firmware 1.11 on Intel macOS. Other systems have automated build and software tests only. Native infrared capture remains unverified. SHA256SUMS covers all six downloads.' \
+              'Version 0.3.0 adds two fixed RGB16 film holder overviews to the Epson Perfection V850 Pro worker. Update the Epson package in **Settings → Drivers** and reconnect the scanner. To use the overview profiles, choose a SilverCraft version with **Film holders** support.' \
+              'Remove the white document mat and align the dry holder with the guides. Both overviews start at (0, 0) and cover approximately 149.01 × 246.38 mm. Choose 150 ppi for 880 × 1,455 pixels or 300 ppi for 1,760 × 2,910 pixels. Check the right edge before cropping. The app handles frame selection and export.' \
+              'Protocol 1 is unchanged. The optional `--holder-overview-controls` query reports both profiles for `capture_holder_overview`. Existing requests keep their original areas, including the standard holder crops at 150–2,400 ppi, the center crop at 3,200, 4,800 and 6,400 ppi and the 300 ppi paper profile.' \
+              'Physical tests covered one GT-X980 with firmware 1.11 on Intel macOS. An initial 150 ppi overview start returned status 0x92. The cause remains unknown. The worker does not retry failed starts. Both overview resolutions subsequently passed sample verification. Native infrared capture remains unverified. SHA256SUMS covers the six workers.' \
               "$marker")
             matching=$(gh api --method POST "$repo/releases" --jq '[.]' \
               -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="Epson Perfection V850 Pro $tag" \

@@ -93,6 +93,19 @@ For an optical comparison, record the starting position of a known strip in the 
 
 On December 14, 2026, following the mounted slide session, a freshly loaded strip twice returned `00 00 00 00 1e 00 0d 17`. Three readings after a focus request of 1 returned `00 00 00 01 1e 00 0d 17`. The driver recognizes these two exact additional responses at index zero. The last byte had also been `17` with the slide inserted and removed. Its meaning is unknown. A different focus, flag or index with this final byte requires a separate observation.
 
+### December 15, 2026 — strip insertion and focus
+
+The operator confirmed the leader of the same Kodak Gold strip at relative index 0 on one reflecta RPS 10M running firmware 1.70. Each status query returned eight `DD` bytes, shown here in hexadecimal. Times are CET.
+
+| Observation | DD response | Result |
+| --- | --- | --- |
+| Standalone status at 13:38:56, 13:40:22, 13:40:23 and 13:44:50 | `00 00 00 00 1e 00 0d 07` | Index 0, focus 0 |
+| Readback after one `D1` focus request for position 1, then two standalone checks one second apart | `00 00 00 01 1e 00 0d 07` | Index 0, focus 1 on all three readings |
+
+The first test worker rejected the unfamiliar focus readback. The operator checked the status without repeating the focus request. No film movement or exposure was requested in this check. Focus positions and strip indices are device counts. These observations establish no physical distance or sharpness.
+
+Version 0.2.1-dev.1 accepts only these two complete additional strip responses. The meaning of the final byte remains unknown. Neither reading establishes a later index, the number of frames remaining, or a physical end-of-strip indicator.
+
 For a strip series test, confirm the number of available frames and path clearance at the gate. Record the settled relative index before each capture at 1,250 ppi and 100% relative exposure. Verify the saved TIFF and confirm the same index again before calling `advance_from` with that index. The new operation uses the measured Next sequence. Synthetic fixtures cover a stale initial index, an index change during preparation, one confirmed advance, an unchanged index, and a disconnect after submission. Confirm the neighboring index and physical placement before continuing. The observed flags do not establish the remaining frame count. Never repeat an unconfirmed step automatically.
 
 ## Fine positioning
@@ -110,3 +123,55 @@ In the first physical manual-focus capture, the scanner reported position 1 befo
 The native manual capture checks the reported focus after settling and before starting optics, then again after the last image transfer. Both readings must match the request and relative strip index for `matched_before_and_after()` to return true. A pre-scan mismatch prevents exposure. An unavailable or different post-scan position is reported alongside the completed image. Bench confirmation of these readbacks establishes two observation times. Use a fine-detail test target to evaluate sharpness at different settings.
 
 A cold restart on this Intel Mac left the bridge without an active USB configuration. SilverCraft checked its unique advertised layout, set configuration 1, then identified the device and reported the loaded strip at index 0. On this unit an eight-step fine movement produced a 48–49 pixel displacement of the same photographic edge at 1250 ppi. The next full frame step preserved fine registration. A manual setting of 15 was read back before the optical capture; the scanner returned to position 0 after capture. Preserve both observations with the file.
+
+## December 15, 2026 · possible end of strip
+
+On the RPS 10M, firmware 1.70, a three-exposure 35 mm color negative with
+leader reported DD byte 6 as 0x0d, 0x0d, 0x1d, 0x15, 0x35 at positions
+0–4. A six-exposure monochrome negative without that leader reported
+0x0d, 0x0d, 0x1d, 0x1d, 0x15, 0x35 at positions 0–5. The operator
+identified the last complete photograph independently on each strip.
+0x35 was stable before and after the last scan in both runs. Neither
+run advanced beyond the last image. Manual ejection of the first strip
+returned the exact empty state 00 00 04 03 1e 00 24 00 twice.
+
+Treat 0x35 on a settled loaded strip as a reason to block automatic
+advance and alignment while retaining current-frame acquisition. The
+off-by-one difference in the two terminal indices rules out a fixed
+frame number. These trials do not establish the meaning of every bit,
+remaining film length, or behavior with long trailers and unusual cuts.
+
+The operator reports automatic ejection through the left exit at
+restart. After the interrupted high-resolution trial the device moved
+to a new USB address. The reloaded strip reported relative index 0,
+although it had been at 5 before the restart. Recheck the film, the
+device identity and optical alignment before requesting another scan.
+
+## High-resolution strip capture
+
+On December 15, 2026, an isolated native Rust test on an RPS 10M with
+firmware 1.70 first attempted a full-field 5,000 ppi RGB16 strip capture
+at relative index 5. After about 130 seconds a READ command (0x08)
+received status 0x08 instead of 0x01. The test stopped without replay
+or a TIFF. The failing block was not recorded.
+
+After restart and reinsertion, two stationary passes on the same frame
+started at exact DD status `00 00 00 00 1e 00 0d 17`. The test read
+this status before and after setup, requested absolute focus once,
+then checked that only byte 3 changed to the requested value. Each
+pass used one optical start, 100% relative exposure, no film movement
+and a 150 ms pause after each of 57 completed image blocks.
+
+| Requested focus | Before exposure | After capture | Relative index before and after | Duration |
+|---|---|---|---|---|
+| 1 | 1 | 0 | 0 | 267.5 s |
+| 8 | 8 | 0 | 0 | 273.5 s |
+
+Both passes returned 7,101 × 4,784 pixels and 7,101 shading columns.
+Each TIFF was decoded and all 101,913,552 RGB16 samples matched its
+acquisition buffer. The original DD status returned after each pass.
+The timing and starting position both changed after the failed trial.
+These observations cannot establish the cause of the busy response,
+the best focus setting, or the physical registration of shading columns.
+Other strip positions, partial scans and infrared at this resolution
+remain unverified.

@@ -24,6 +24,26 @@ pub const fn infrared_capabilities() -> InfraredCapabilities {
     }
 }
 
+/// A distinct profile keeps the strict legacy RGB and infrared queries stable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HighResolutionStripCapabilities {
+    pub profile_version: u8,
+    pub settings: Settings,
+    pub focus_positions: [u8; 2],
+}
+
+pub fn high_resolution_strip_capabilities() -> HighResolutionStripCapabilities {
+    HighResolutionStripCapabilities {
+        profile_version: 1,
+        settings: Settings {
+            resolution_ppi: 5000,
+            ..Settings::default()
+        },
+        focus_positions: [1, 8],
+    }
+}
+
 /// Measured resolutions for a front-mounted slide at 100% relative exposure.
 pub const MOUNTED_RESOLUTIONS: &[u32] = &[1250, 2500, 5000];
 

@@ -23,6 +23,7 @@ use tiff::{
 mod alignment;
 pub mod dng;
 pub mod driver_packages;
+pub mod holder;
 mod ir_alignment;
 pub mod mcp;
 pub mod measurements;
@@ -403,7 +404,7 @@ impl Carrier {
                 "Manual focus is unavailable for mounted slides.",
             )),
             (Self::RestartRequired, _) => Err(io::Error::other(
-                "Unverified reflecta film state (0x4d). Once idle, restart the scanner and reconnect it. Check the strip position before continuing.",
+                "Unverified reflecta film state (0x4d). Once idle, clear the left exit before restarting. The scanner can eject the strip. Reload, reconnect and check the new position.",
             )),
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -428,6 +429,13 @@ pub struct ScannerSelection {
     pub controls: Option<Controls>,
     #[serde(skip_serializing_if = "Option::is_none")]
     infrared_profile: Option<reflecta_rps10m::controls::InfraredCapabilities>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    holder_overview_profiles: Vec<epson_v850::controls::Profile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    high_resolution_strip_profile:
+        Option<reflecta_rps10m::controls::HighResolutionStripCapabilities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    high_resolution_strip_index: Option<u8>,
     #[serde(skip)]
     backend: ScannerBackend,
     #[serde(skip)]
@@ -502,7 +510,21 @@ impl ScannerSelection {
         self.carrier == Carrier::Empty
     }
 
+    pub fn high_resolution_strip_focuses(&self) -> Option<[u8; 2]> {
+        if self.carrier != Carrier::FilmStrip
+            || self.firmware != "1.70"
+            || self.high_resolution_strip_index.is_none()
+        {
+            return None;
+        }
+        self.high_resolution_strip_profile
+            .map(|p| p.focus_positions)
+    }
+
     pub fn capture_resolutions(&self) -> &[u32] {
+        if self.high_resolution_strip_focuses().is_some() {
+            return &[1250, 5000];
+        }
         if let Some(Controls::Epson(controls)) = &self.controls {
             return if self.carrier == Carrier::EpsonReflective {
                 &controls.reflective_resolutions_ppi
@@ -561,6 +583,7 @@ impl ScannerSelection {
         // identity must still pass their own verification. An unrecognized
         // IR response disables IR for this session, never a fallback scan.
         let infrared_profile = recipes::infrared_profile(&worker).unwrap_or_default();
+        let holder_overview_profiles = recipes::overview_profiles(&worker).unwrap_or_default();
         let (backend, model, firmware) = match worker.driver {
             Driver::EpsonV850 => {
                 let firmware = identify_when_ready(|| {
@@ -588,10 +611,16 @@ impl ScannerSelection {
                 )
             }
         };
-        let carrier = match backend {
+        let (carrier, high_resolution_strip_index) = match backend {
             ScannerBackend::Reflecta => read_carrier(&worker, location)?,
-            ScannerBackend::Epson => Carrier::EpsonHolder,
+            ScannerBackend::Epson => (Carrier::EpsonHolder, None),
         };
+        let high_resolution_strip_profile =
+            if high_resolution_strip_index.is_some() && firmware == "1.70" {
+                recipes::high_resolution_profile(&worker).unwrap_or_default()
+            } else {
+                None
+            };
         Ok(Self {
             family: candidate.family,
             location: location.clone(),
@@ -602,6 +631,10 @@ impl ScannerSelection {
             carrier,
             controls,
             infrared_profile,
+            holder_overview_profiles,
+            high_resolution_strip_profile,
+            high_resolution_strip_index: high_resolution_strip_profile
+                .and(high_resolution_strip_index),
             backend,
             worker,
             scan_button_key: button_key(&candidate.usb_id, None),
@@ -613,7 +646,14 @@ impl ScannerSelection {
         if self.backend != ScannerBackend::Reflecta {
             return Err(unsupported_scanner_operation());
         }
-        self.carrier = read_carrier(&self.worker, &self.location)?;
+        let (carrier, index) = read_carrier(&self.worker, &self.location)?;
+        self.carrier = carrier;
+        self.high_resolution_strip_profile = if index.is_some() && self.firmware == "1.70" {
+            recipes::high_resolution_profile(&self.worker).unwrap_or_default()
+        } else {
+            None
+        };
+        self.high_resolution_strip_index = self.high_resolution_strip_profile.and(index);
         self.capabilities = self.carrier.capabilities();
         Ok(self)
     }
@@ -754,7 +794,89 @@ impl ScannerSelection {
         let bytes = epson_call(&self.worker, &self.location, operation)?;
         decode_epson_capture(&bytes, recipe.resolution_ppi, recipe.carrier)
     }
+
+    pub fn holder_overview_resolutions(&self) -> Vec<u32> {
+        if self.carrier != Carrier::EpsonHolder || self.firmware != "1.11" {
+            return Vec::new();
+        }
+        self.holder_overview_profiles
+            .iter()
+            .map(|p| p.resolution_ppi)
+            .collect()
+    }
+
+    /// Archive the full measured dry-holder field, independent of the current single-frame crop.
+    pub fn scan_holder_overview(&self, path: &Path, ppi: u32) -> io::Result<ExportReport> {
+        if !self.holder_overview_resolutions().contains(&ppi) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Choose a dry-holder overview resolution offered by the installed Epson driver.",
+            ));
+        }
+        let profile = self
+            .holder_overview_profiles
+            .iter()
+            .copied()
+            .find(|p| p.resolution_ppi == ppi)
+            .ok_or_else(unsupported_scanner_operation)?;
+        ensure_tiff_destination(path)?;
+        let output = prepare_output(path)?;
+        let recipe = Recipe {
+            driver_version: self.driver_version.clone(),
+            firmware: self.firmware.clone(),
+            carrier: self.carrier,
+            resolution_ppi: ppi,
+            width: profile.geometry.width,
+            height: profile.geometry.height,
+            strip_focus: None,
+            crop_um: None,
+            device: Some(DeviceSettings::EpsonOverview(profile)),
+        };
+        let reply = epson_call(
+            &self.worker,
+            &self.location,
+            EpsonCommand::CaptureHolderOverview {
+                resolution_ppi: ppi,
+            },
+        )?;
+        let frame = decode_epson_field(&reply, ppi, profile.geometry)?;
+        write_staged_tiff(
+            &frame,
+            path,
+            FrameOrigin::NativeEpson {
+                dpi: ppi,
+                recipe: &recipe,
+            },
+            None,
+            output,
+        )
+    }
     fn capture(&self, recipe: &Recipe) -> io::Result<reflecta_rps10m::acquisition::CurrentFrame> {
+        if let Some(DeviceSettings::ReflectaHighResolutionStrip(profile)) = recipe.device {
+            let expected_index = self
+                .high_resolution_strip_index
+                .ok_or_else(unsupported_scanner_operation)?;
+            let focus = recipe
+                .strip_focus
+                .ok_or_else(unsupported_scanner_operation)?;
+            if self.high_resolution_strip_focuses() != Some(profile.focus_positions)
+                || self.high_resolution_strip_profile != Some(profile)
+            {
+                return Err(unsupported_scanner_operation());
+            }
+            let (reply, plane) = driver_call(
+                &self.worker,
+                &self.location,
+                DriverCommand::CaptureHighResolutionStrip {
+                    expected_index,
+                    focus,
+                },
+            )?;
+            let DriverReply::Capture(header) = reply else {
+                return Err(unexpected_driver_reply());
+            };
+            return header.decode_high_resolution_strip(&plane, expected_index, focus);
+        }
         let operation = match recipe.device {
             Some(DeviceSettings::ReflectaInfrared(_)) if self.supports_infrared() => {
                 DriverCommand::CaptureInfraredStrip
@@ -902,6 +1024,21 @@ pub fn scan_epson_v850_at(
     )
 }
 
+pub fn scan_epson_overview_at(
+    location: Option<&str>,
+    path: &Path,
+    ppi: u32,
+) -> io::Result<ExportReport> {
+    ensure_tiff_destination(path)?;
+    if !epson_v850::controls::holder_overview_profiles()
+        .iter()
+        .any(|p| p.resolution_ppi == ppi)
+    {
+        return Err(unsupported_scanner_operation());
+    }
+    select_scanner(Driver::EpsonV850, location)?.scan_holder_overview(path, ppi)
+}
+
 /// One fixed glass area for a paper photograph. Never fall back to the film holder.
 pub fn scan_epson_print_at(location: Option<&str>, path: &Path) -> io::Result<ExportReport> {
     ensure_tiff_destination(path)?;
@@ -962,6 +1099,14 @@ fn epson_call(
 
 fn decode_epson_capture(bytes: &[u8], ppi: u32, carrier: Carrier) -> io::Result<RawFrame> {
     let expected = carrier.epson_settings(ppi)?.profile()?.geometry;
+    decode_epson_field(bytes, ppi, expected)
+}
+
+fn decode_epson_field(
+    bytes: &[u8],
+    ppi: u32,
+    expected: epson_v850::PixelRect,
+) -> io::Result<RawFrame> {
     let (reply, plane) = epson_worker::decode_reply(bytes)?;
     match reply {
         EpsonReply::Capture {
@@ -983,15 +1128,19 @@ fn unexpected_driver_reply() -> io::Error {
     io::Error::other("The scanner driver replied to a different operation.")
 }
 
-fn read_carrier(installed: &driver_packages::Installed, location: &str) -> io::Result<Carrier> {
-    let carrier = Carrier::from_gate(read_rps_status(installed, location)?);
+fn read_carrier(
+    installed: &driver_packages::Installed,
+    location: &str,
+) -> io::Result<(Carrier, Option<u8>)> {
+    let status = read_rps_status(installed, location)?;
+    let carrier = Carrier::from_gate(status);
     if carrier == Carrier::MountedSlide && !installed.supports_mounted_slide() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Mounted slide detected. Update the reflecta driver in Scanner drivers.",
         ));
     }
-    Ok(carrier)
+    Ok((carrier, worker::high_resolution_strip_index(&status)))
 }
 
 fn read_rps_status(installed: &driver_packages::Installed, location: &str) -> io::Result<[u8; 8]> {
@@ -1081,7 +1230,19 @@ pub fn scan_reflecta(
         relative_exposure_percent: options.slide_exposure_percent.unwrap_or(100),
         ..Default::default()
     };
-    settings.validate(mounted, focus)?;
+    if !mounted && options.resolution_ppi == 5000 {
+        if !focus.is_some_and(|value| {
+            reflecta_rps10m::controls::high_resolution_strip_capabilities()
+                .focus_positions
+                .contains(&value)
+        }) {
+            return Err(invalid(
+                "Choose manual focus 1 or 8 for a 5000 ppi strip frame.",
+            ));
+        }
+    } else {
+        settings.validate(mounted, focus)?;
+    }
     ensure_tiff_destination(path)?;
     let scanner = select_scanner(Driver::ReflectaRps10m, location)?;
     if scanner.is_mounted_slide() != mounted {
@@ -1303,6 +1464,8 @@ pub struct ScanFocusReport {
     pub requested: u8,
     pub before_scan: u8,
     pub after_scan: Option<u8>,
+    /// False also covers an unavailable post-scan reading.
+    pub same_strip_index: bool,
     pub matched_before_and_after: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -1674,6 +1837,14 @@ fn write_staged_tiff(
         FrameOrigin::Derived {
             kind, description, ..
         } => (kind, description, None),
+        FrameOrigin::NativeRps {
+            dpi: 5000,
+            mounted_slide: false,
+            ..
+        } => {
+            const STRIP: &str = "Reflecta RPS 10M family, model 0x0048, firmware 1.70. Native 5000 ppi RGB16 strip capture at index 0. No host correction, inversion or assigned color profile. Focus during exposure and shading registration are unverified.";
+            ("reflecta-rps10m-usb", STRIP, Some(STRIP))
+        }
         FrameOrigin::NativeRps { dpi, .. } if dpi != 1250 => (
             "reflecta-rps10m-usb",
             RPS_SLIDE_DESCRIPTION,
@@ -1711,6 +1882,10 @@ fn write_staged_tiff(
             requested: readings.requested,
             before_scan: readings.before_scan.current,
             after_scan: readings.after_scan.as_ref().ok().map(|state| state.current),
+            same_strip_index: readings
+                .after_scan
+                .as_ref()
+                .is_ok_and(|after| after.relative_index == readings.before_scan.relative_index),
             matched_before_and_after: readings.matched_before_and_after(),
             warning: readings
                 .after_scan

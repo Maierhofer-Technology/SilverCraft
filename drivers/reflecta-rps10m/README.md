@@ -4,7 +4,7 @@ This Rust backend detects USB family candidates for the reflecta RPS 10M and Pac
 
 ## Install with SilverCraft
 
-In SilverCraft 0.1.2 or later, open **Scanner drivers…** and select **reflecta RPS 10M** to install or update the worker. [Driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) contain workers for Intel and ARM on macOS, Windows, and Linux, plus a `SHA256SUMS` file. The driver version is independent of the app version. See the [0.2.0 release notes](docs/releases/v0.2.0.md) for the new controls and their limits. Older clients can continue to use their existing protocol 1 commands.
+In SilverCraft 0.1.2 or later, open **Scanner drivers…** and select **reflecta RPS 10M** to install or update the worker. [Driver releases](https://github.com/Maierhofer-Technology/reflecta-rps10m/releases) contain workers for Intel and ARM on macOS, Windows, and Linux, plus a `SHA256SUMS` file. The driver version is independent of the app version. See the [0.3.0 release notes](docs/releases/v0.3.0.md) for the new controls and their limits. Older clients can continue to use their existing protocol 1 commands.
 
 ## Build from source
 
@@ -58,15 +58,23 @@ The native five-byte probe reached the bulk read and observed completion status 
 
 ## Infrared strip capture
 
-To build 0.2.0, use the [pinned scanner-interface source](https://github.com/Maierhofer-Technology/SilverCraft/tree/2bdc67bddb183ddad46715761dfd1b0b97037013/drivers/scanner-interface) as the sibling crate. An older standalone checkout can have the same version string while missing `RawFrame::with_infrared` and `infrared_samples`. Build against the pinned source in a separate directory if you need to retain that checkout.
+To build 0.3.0, use the [pinned scanner-interface source](https://github.com/Maierhofer-Technology/SilverCraft/tree/2bdc67bddb183ddad46715761dfd1b0b97037013/drivers/scanner-interface) as the sibling crate. An older standalone checkout can have the same version string while missing `RawFrame::with_infrared` and `infrared_samples`. Build against the pinned source in a separate directory if you need to retain that checkout.
 
 `--infrared-controls` describes one fixed RGB16 + IR16 profile at 1,250 ppi, 100% relative exposure and absolute focus 1. This offline query is separate from the unchanged RGB-only `--capture-controls` response. Only a client that explicitly requests protocol 1 operation `{"command":"capture_infrared_strip"}` can receive this profile. It takes no parameters. It requires a stationary, settled filmstrip and verifies focus on the same relative index before a single exposure. No slide, left-exit, film transport or automatic retry is available through this command.
 
 The capture header contains `infrared_samples` only for this operation. Its value is 2,122,900. The payload contains the original interleaved RGB16LE plane followed by one complete IR16LE plane. Both grids have 1,775 × 1,196 samples per channel. An infrared client must verify the presence of the extra plane. The measured grids have the same dimensions, but full-field optical registration remains unverified. See the [infrared bench notes](BENCH.md#infrared-strip-capture).
 
+## High-resolution strip capture
+
+Worker 0.3.0 adds a separate, offline `--high-resolution-strip-controls` query. Profile version 1 describes one full-frame, stationary RGB16 strip capture at 5,000 ppi, 100% relative exposure and absolute focus 1 or 8. The existing `--capture-controls` and `--infrared-controls` queries are unchanged.
+
+Check `worker::high_resolution_strip_index` against a fresh status. Only the exact [measured start state](BENCH.md#high-resolution-strip-capture) at relative index 0 qualifies. In protocol 1 use an explicit operation such as `{"command":"capture_high_resolution_strip","expected_index":0,"focus":8}`. The worker checks the gate twice, verifies focus before exposure and requires the same position with focus 0 afterward. Preserve both focus readings and the original request. The operation has no transport, crop, infrared, or automatic retry.
+
+Use `Capture::decode_high_resolution_strip` with the requested index and focus to verify the response. Allow for the JSON header plus 203,827,104 bytes of RGB16LE data and several minutes of capture time. After any error inspect the film and scanner before issuing a new request.
+
 ## Capture controls
 
-Run `silvercraft-reflecta-rps10m --capture-controls` to print the worker's JSON capabilities without accessing USB. Worker 0.2.0 retains the following RGB-only combinations from 0.1.2. Each preserves RGB16 samples.
+Run `silvercraft-reflecta-rps10m --capture-controls` to print the worker's JSON capabilities without accessing USB. Worker 0.3.0 retains the following RGB-only combinations from 0.1.2. Each preserves RGB16 samples.
 
 | Carrier | Resolution | Dimensions | Relative RGB exposure | Focus |
 | --- | ---: | --- | --- | --- |
@@ -90,6 +98,8 @@ Open a unique candidate with `transport::Scanner::open_unique()` and call `ident
 `IdentifiedScanner::film_status()` waits for readiness, then reads eight raw status bytes once. `IdentifiedScanner::move_film(FilmDirection::Next)` requests the next relative strip index. `FilmDirection::Previous` requests the preceding index. Each operation checks a loaded strip, sends one movement request and reads the resulting status. The receipt exposes both raw readings. `expected_index_reported()` checks whether the scanner still reports a loaded strip and the expected neighboring index. At index zero the driver rejects a previous request. On the bench, the operator watched the loaded strip move one frame to the right as a native next request changed the index from 0 to 1. Previous from a positive index has been verified in simulation. Use the viewing window or a scan to identify the resulting image. [Bench procedure](BENCH.md#verify-film-transport)
 
 For strip series, protocol 1 command `advance_from` requires `expected_index`. It checks the starting DD response before focus preparation, then confirms the same settled index before submitting one forward request in the same USB claim. The motion reply contains both readings and a confirmation flag. An unchanged index or an uncertain outcome requires a physical check before another request. A client must never fall back to an unguarded move when an older worker rejects this command.
+
+Both `advance_from` and `nudge_from` stop at a possible strip end. A settled strip with DD byte 6 equal to `0x35` was observed at the last full exposure on two strips. Check the image before any further movement. Leave the left exit clear before a restart because this scanner can eject the strip.
 
 The separate [mounted slide bench experiment](BENCH.md#mounted-slide-experiment) uses the explicit protocol 1 command `capture_mounted`. It accepts no settings, requires two identical readings of a measured occupied slide-slot state, and sends no focus or transport request. Optical support remains experimental.
 

@@ -89,6 +89,37 @@ fn protocol_and_every_published_capture_preset_match_the_host() {
 }
 
 #[test]
+fn holder_overview_is_optional_and_independent_of_existing_crop_settings() {
+    let report = report(&["--holder-overview-controls"]);
+    assert_eq!(report, json!(controls::holder_overview_profiles()));
+    assert_eq!(
+        report,
+        json!([{
+            "resolution_ppi": 150, "field": "overview", "rows_per_block": 12,
+            "geometry": {"x": 0, "y": 0, "width": 880, "height": 1455}
+        }, {
+            "resolution_ppi": 300, "field": "overview", "rows_per_block": 6,
+            "geometry": {"x": 0, "y": 0, "width": 1760, "height": 2910}
+        }])
+    );
+    let operation = epson_v850::worker::Command::CaptureHolderOverview {
+        resolution_ppi: 150,
+    };
+    assert_eq!(
+        json!(operation),
+        json!({"command":"capture_holder_overview","resolution_ppi":150})
+    );
+    for p in controls::holder_overview_profiles() {
+        assert_eq!(p.field, epson_v850::HolderField::Overview);
+        assert!(!controls::capabilities().profiles.contains(&p));
+        assert_ne!(
+            p.geometry,
+            epson_v850::holder_geometry(p.resolution_ppi).unwrap()
+        );
+    }
+}
+
+#[test]
 fn planning_an_infrared_crop_does_not_authorize_capture() {
     assert_eq!(
         report(&[

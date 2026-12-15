@@ -11,8 +11,13 @@ runs:
       if: runner.os == 'Linux' && runner.environment == 'github-hosted'
       shell: bash
       run: |
-        sudo apt-get update -qq
-        sudo apt-get install -y --no-install-recommends \
+        # Only Ubuntu archives are needed. Unrelated runner feeds can reject access.
+        sources=/etc/apt/sources.list.d/ubuntu.sources
+        if [[ ! -s "$sources" ]]; then sources=/etc/apt/sources.list; fi
+        test -s "$sources"
+        apt_sources=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+        sudo apt-get "${apt_sources[@]}" update -qq
+        sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends \
           pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
     - name: Select the native Rust toolchain for this job
       shell: bash

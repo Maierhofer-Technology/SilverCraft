@@ -90,6 +90,8 @@ fn nudge_loaded_strip(
     wait_until_ready(usb).map_err(MovementNotRequested)?;
     let before = read_film_status(usb).map_err(MovementNotRequested)?;
     require_loaded_status(&before).map_err(MovementNotRequested)?;
+    crate::film_transport::check_automatic_step(&before, expected_index)
+        .map_err(MovementNotRequested)?;
     if let Some(expected) = expected_index
         && before[2] != expected
     {
@@ -216,6 +218,17 @@ mod tests {
                 assert!(usb.replies.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn automatic_correction_stops_at_possible_end() {
+        let mut usb = Fixture::new();
+        usb.replies = [[0, 0, 5, 0, 30, 0, 0x35, 0]; 2].into();
+        assert!(matches!(
+            nudge_loaded_strip(&mut usb, FilmDirection::Next, 1, Some(5)),
+            Err(FilmTransportError::MovementNotRequested(_))
+        ));
+        assert_eq!(usb.commands, [READY.to_vec(), STATUS.to_vec()]);
     }
 
     #[test]

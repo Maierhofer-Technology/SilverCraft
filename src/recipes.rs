@@ -64,7 +64,43 @@ impl Controls {
 pub enum DeviceSettings {
     Reflecta(reflecta::Settings),
     ReflectaInfrared(reflecta::InfraredCapabilities),
+    ReflectaHighResolutionStrip(reflecta::HighResolutionStripCapabilities),
     Epson(epson::Settings),
+    EpsonOverview(epson::Profile),
+}
+
+pub(super) fn high_resolution_profile(
+    worker: &Installed,
+) -> io::Result<Option<reflecta::HighResolutionStripCapabilities>> {
+    if worker.driver != Driver::ReflectaRps10m
+        || Version::parse(&worker.package.version).map_err(io::Error::other)?
+            < Version::parse("0.3.0-dev.1").expect("known version")
+    {
+        return Ok(None);
+    }
+    let bytes =
+        super::worker_process::high_resolution_strip_controls(worker.verified_executable()?)?;
+    let profile: reflecta::HighResolutionStripCapabilities =
+        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if profile != reflecta::high_resolution_strip_capabilities() {
+        return Err(super::unsupported_scanner_operation());
+    }
+    Ok(Some(profile))
+}
+
+pub(super) fn overview_profiles(worker: &Installed) -> io::Result<Vec<epson::Profile>> {
+    if worker.driver != Driver::EpsonV850
+        || Version::parse(&worker.package.version).map_err(io::Error::other)?
+            < Version::parse("0.3.0-dev.1").expect("known version")
+    {
+        return Ok(Vec::new());
+    }
+    let bytes = super::worker_process::overview_controls(worker.verified_executable()?)?;
+    let profiles: Vec<epson::Profile> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if profiles != epson::holder_overview_profiles() {
+        return Err(super::unsupported_scanner_operation());
+    }
+    Ok(profiles)
 }
 
 pub(super) fn infrared_profile(
@@ -253,6 +289,21 @@ impl ScannerSelection {
             super::pixel_area(area, ppi, width, height)?;
         }
         let device = match &self.controls {
+            Some(Controls::Reflecta(_)) if self.carrier == Carrier::FilmStrip && ppi == 5000 => {
+                let profile = self
+                    .high_resolution_strip_profile
+                    .ok_or_else(super::unsupported_scanner_operation)?;
+                if options.infrared
+                    || options.slide_exposure_percent.is_some()
+                    || !focus.is_some_and(|v| profile.focus_positions.contains(&v))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "A 5000 ppi strip frame requires explicit focus 1 or 8, RGB and 100% exposure.",
+                    ));
+                }
+                Some(DeviceSettings::ReflectaHighResolutionStrip(profile))
+            }
             Some(Controls::Reflecta(_)) if options.infrared => {
                 Some(DeviceSettings::ReflectaInfrared(
                     self.infrared_profile

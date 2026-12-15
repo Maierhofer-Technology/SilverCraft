@@ -3,7 +3,7 @@ use crate::{PixelRect, controls::Profile};
 use serde::{Deserialize, Serialize};
 use std::io;
 
-/// The scanner reads a fixed physical region for each source and resolution.
+/// A measured capture field selected by operation, source and resolution.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HolderField {
@@ -12,6 +12,7 @@ pub enum HolderField {
     #[serde(rename = "center_35mm")]
     Center35mm,
     ReflectivePrint,
+    Overview,
 }
 
 impl HolderField {
@@ -20,13 +21,14 @@ impl HolderField {
             Self::Standard => "Standard holder area (70.44 × 86.02 mm)",
             Self::Center35mm => "Center crop (36.58 × 24.38 mm)",
             Self::ReflectivePrint => "Print on glass (113.79 × 165.27 mm)",
+            Self::Overview => "Holder overview (149.01 × 246.38 mm)",
         }
     }
 
     /// Time allowed for FS G and all raster blocks, excluding setup and output.
     pub const fn scan_timeout_secs(self) -> u64 {
         match self {
-            Self::Standard | Self::ReflectivePrint => 300,
+            Self::Standard | Self::ReflectivePrint | Self::Overview => 300,
             Self::Center35mm => 600,
         }
     }
@@ -60,6 +62,32 @@ pub const STANDARD_HOLDER_RESOLUTIONS: &[u32] = &[300, 150, 600, 1200, 2400];
 /// The first entry is the default. New modes require a separately checked
 /// holder geometry, scan header and acquisition on the identified device.
 pub const HOLDER_RESOLUTIONS: &[u32] = &[300, 150, 600, 1200, 2400, 3200, 4800, 6400];
+
+// A separate operation keeps standard capture and preview coordinates unchanged.
+pub(crate) const OVERVIEW_PROFILES: &[Profile] = &[
+    Profile {
+        field: HolderField::Overview,
+        resolution_ppi: 150,
+        geometry: PixelRect {
+            x: 0,
+            y: 0,
+            width: 880,
+            height: 1455,
+        },
+        rows_per_block: 12,
+    },
+    Profile {
+        field: HolderField::Overview,
+        resolution_ppi: 300,
+        geometry: PixelRect {
+            x: 0,
+            y: 0,
+            width: 1760,
+            height: 2910,
+        },
+        rows_per_block: 6,
+    },
+];
 
 /// Measured reflective print field at the scanner's origin.
 pub const REFLECTIVE_300PPI: PixelRect = PixelRect {
