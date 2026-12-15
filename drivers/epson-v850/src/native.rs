@@ -1,7 +1,8 @@
 //! Measured Epson V850 capture fields over the Epson ESC/I extended protocol.
 use super::{
     HolderField, PixelRect,
-    controls::{Settings, Source},
+    controls::{Profile, Settings, Source},
+    geometry::OVERVIEW_PROFILES,
 };
 use nusb::{
     Endpoint, MaybeFuture,
@@ -86,8 +87,29 @@ struct CaptureProfile {
 
 impl CaptureProfile {
     fn new(settings: Settings) -> io::Result<Self> {
-        let profile = settings.profile()?;
-        Ok(Self {
+        Ok(Self::from_profile(settings, settings.profile()?))
+    }
+
+    fn overview(resolution_ppi: u32) -> io::Result<Self> {
+        let profile = OVERVIEW_PROFILES
+            .iter()
+            .copied()
+            .find(|p| p.resolution_ppi == resolution_ppi)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "No verified Epson holder overview at this resolution.",
+                )
+            })?;
+        let settings = Settings {
+            resolution_ppi,
+            ..Settings::default()
+        };
+        Ok(Self::from_profile(settings, profile))
+    }
+
+    fn from_profile(settings: Settings, profile: Profile) -> Self {
+        Self {
             settings,
             field: profile.field,
             geometry: profile.geometry,
@@ -96,7 +118,7 @@ impl CaptureProfile {
                 Source::DryHolder => HOLDER_PROCESSING,
                 Source::Reflective => PRINT_PROCESSING,
             },
-        })
+        }
     }
 
     // Epson ESC/I FS W, offsets 0 through 23 are six little-endian words.
@@ -149,7 +171,7 @@ impl CaptureProfile {
     fn check_field(&self, identity: &[u8; 80]) -> io::Result<()> {
         let area = match self.field {
             HolderField::Standard => return Ok(()),
-            HolderField::Center35mm => 36,
+            HolderField::Center35mm | HolderField::Overview => 36,
             HolderField::ReflectivePrint => 20,
         };
         let word =
@@ -160,7 +182,12 @@ impl CaptureProfile {
         let fits = |extent: u32, available: u32| {
             u64::from(extent) * u64::from(base) <= u64::from(available) * u64::from(ppi)
         };
+        // The overview reaches the measured lower edge of the transparency unit.
+        // Require the complete set of observed limits even on a larger unit.
+        let changed_overview_limits = self.field == HolderField::Overview
+            && (min, max, line_limit, word(36), word(40)) != (25, 12800, 40800, 28320, 46560);
         if base != 4800
+            || changed_overview_limits
             || min == 0
             || !(min..=max).contains(&ppi)
             || g.width > line_limit
@@ -212,6 +239,12 @@ pub fn capture_holder_at(location: &str, resolution_ppi: u32) -> io::Result<RawF
             ..Settings::default()
         },
     )
+}
+
+/// Capture a fixed dry-holder overview. Standard holder presets remain separate.
+pub fn capture_holder_overview_at(location: &str, resolution_ppi: u32) -> io::Result<RawFrame> {
+    let selected = CaptureProfile::overview(resolution_ppi)?;
+    capture(&mut UsbSession::open(location)?, &selected)
 }
 
 /// Resolve all capture fields and reject unsupported formats before USB access.
@@ -371,13 +404,20 @@ fn set_holder_focus(wire: &mut impl Wire, focus: HolderFocus) -> io::Result<()> 
 fn capture(wire: &mut impl Wire, profile: &CaptureProfile) -> io::Result<RawFrame> {
     initialize_capture(wire, profile)?;
     let parameters = profile.parameters();
-    if profile.settings.source == Source::Reflective {
+    if matches!(
+        profile.field,
+        HolderField::ReflectivePrint | HolderField::Overview
+    ) {
         let defaults = read_parameters(wire)?;
-        // Change only the raster, sample format, and rows per block. Require
-        // option 0, normal mode, and all processing and reserved bytes intact.
-        if defaults[26..28] != parameters[26..28] || defaults[29..] != parameters[29..] {
+        // Both profiles start from the observed reflective defaults. Check the
+        // option, scan mode, processing and reserved bytes before selecting film.
+        let mut expected = [0; 64];
+        expected[29] = 1;
+        expected[31] = 128;
+        expected[33] = 128;
+        if defaults[26..28] != expected[26..28] || defaults[29..] != expected[29..] {
             return Err(invalid(
-                "Unexpected Epson initialization defaults for a print. No scan started.",
+                "Unexpected Epson initialization defaults. No scan started.",
             ));
         }
     }
@@ -394,6 +434,10 @@ fn capture(wire: &mut impl Wire, profile: &CaptureProfile) -> io::Result<RawFram
         return Err(invalid(
             "The Epson parameters did not round-trip unchanged.",
         ));
+    }
+    if profile.field == HolderField::Overview {
+        // Keep the settling interval used in the measured overview sequence.
+        std::thread::sleep(Duration::from_millis(750));
     }
     check_ready(wire, &[ready])?;
     read_rgb(wire, profile)
@@ -679,7 +723,7 @@ mod tests {
 
         fn prepared(profile: &CaptureProfile) -> Self {
             if profile.settings.source == Source::Reflective {
-                let mut wire = Self::print_setup(&print_defaults());
+                let mut wire = Self::initialized_with_defaults(&print_defaults());
                 wire.exchange(&SET_PARAMETERS, &ACK);
                 wire.exchange(&print_parameters(), &ACK);
                 wire.exchange(&READ_PARAMETERS, &print_parameters());
@@ -693,9 +737,12 @@ mod tests {
             let mut wire = MockWire::default();
             wire.exchange(&EXTENDED_ID, &known_identity());
             wire.exchange(&STATUS, &READY);
+            wire.exchange(&INITIALIZE, &ACK);
+            if profile.field == HolderField::Overview {
+                wire.exchange(&READ_PARAMETERS, &print_defaults());
+            }
             for command in [
-                &INITIALIZE[..],
-                &SET_PARAMETERS,
+                &SET_PARAMETERS[..],
                 &profile.parameters(),
                 &SET_FOCUS,
                 &[0x59],
@@ -708,7 +755,7 @@ mod tests {
             wire
         }
 
-        fn print_setup(defaults: &[u8; 64]) -> Self {
+        fn initialized_with_defaults(defaults: &[u8; 64]) -> Self {
             let mut wire = Self::default();
             wire.exchange(&EXTENDED_ID, &known_identity());
             wire.exchange(&STATUS, &HOLDER_READY);
@@ -861,6 +908,77 @@ mod tests {
     }
 
     #[test]
+    fn overview_requires_measured_identity_processing_and_readback() {
+        let selected = CaptureProfile::overview(150).unwrap();
+        let mut parameters = [0; 64];
+        parameters[..8].copy_from_slice(&[150, 0, 0, 0, 150, 0, 0, 0]);
+        parameters[16..24].copy_from_slice(&[0x70, 3, 0, 0, 0xaf, 5, 0, 0]);
+        parameters[24..34].copy_from_slice(&[0x13, 16, 1, 0, 12, 2, 0, 0, 1, 128]);
+        assert_eq!(selected.parameters(), parameters);
+        assert_eq!(
+            selected.header(),
+            [2, 0x12, 0x80, 0xf7, 0, 0, 121, 0, 0, 0, 0xe0, 0x3d, 0, 0]
+        );
+        assert_eq!(selected.frame_bytes() / 2, 3_841_200);
+        assert_eq!(selected.scan_timeout(), Duration::from_secs(300));
+
+        for offset in [4, 8, 12, 16, 36, 40] {
+            let mut identity = known_identity();
+            identity[offset] ^= 1;
+            let mut wire = MockWire::default();
+            wire.exchange(&EXTENDED_ID, &identity);
+            assert!(capture(&mut wire, &selected).is_err());
+            assert!(wire.0.is_empty());
+        }
+        for offset in (26..28).chain(29..64) {
+            let mut defaults = print_defaults();
+            defaults[offset] ^= 1;
+            let mut wire = MockWire::initialized_with_defaults(&defaults);
+            assert!(capture(&mut wire, &selected).is_err());
+            assert!(wire.0.is_empty());
+        }
+        let mut wire = MockWire::initialized_with_defaults(&print_defaults());
+        wire.exchange(&SET_PARAMETERS, &ACK);
+        wire.exchange(&parameters, &ACK);
+        wire.exchange(&SET_FOCUS, &ACK);
+        wire.exchange(&[0x59], &ACK);
+        parameters[63] = 1;
+        wire.exchange(&READ_PARAMETERS, &parameters);
+        assert!(capture(&mut wire, &selected).is_err());
+        assert!(wire.0.is_empty());
+    }
+
+    #[test]
+    fn larger_overview_ends_with_a_full_unacknowledged_block() {
+        let selected = CaptureProfile::overview(300).unwrap();
+        let mut parameters = [0; 64];
+        parameters[..8].copy_from_slice(&[0x2c, 1, 0, 0, 0x2c, 1, 0, 0]);
+        parameters[16..24].copy_from_slice(&[0xe0, 6, 0, 0, 0x5e, 11, 0, 0]);
+        parameters[24..34].copy_from_slice(&[0x13, 16, 1, 0, 6, 2, 0, 0, 1, 128]);
+        assert_eq!(selected.parameters(), parameters);
+        assert_eq!(
+            selected.header(),
+            [2, 0x12, 0x80, 0xf7, 0, 0, 0xe4, 1, 0, 0, 0x80, 0xf7, 0, 0]
+        );
+        assert_eq!(selected.frame_bytes() / 2, 15_364_800);
+        assert_eq!(selected.scan_timeout(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn declined_overview_start_never_retries_or_reads_a_raster() {
+        let selected = CaptureProfile::overview(150).unwrap();
+        let mut wire = MockWire::prepared(&selected);
+        let Some(Exchange::Read { received, .. }) = wire.0.back_mut() else {
+            unreachable!()
+        };
+        received[1] = 0x92;
+        received[2..].fill(0);
+        let error = capture(&mut wire, &selected).unwrap_err();
+        assert!(error.to_string().contains("0x92"));
+        assert!(wire.0.is_empty());
+    }
+
+    #[test]
     fn print_checks_flatbed_limits_before_initialization() {
         let selected = print();
         let mut identity = known_identity();
@@ -892,7 +1010,7 @@ mod tests {
         for offset in (26..28).chain(29..64) {
             let mut defaults = print_defaults();
             defaults[offset] ^= 1;
-            let mut wire = MockWire::print_setup(&defaults);
+            let mut wire = MockWire::initialized_with_defaults(&defaults);
             assert_eq!(
                 capture(&mut wire, &selected).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
@@ -900,7 +1018,7 @@ mod tests {
             assert!(wire.0.is_empty());
         }
         for mismatch in [true, false] {
-            let mut wire = MockWire::print_setup(&print_defaults());
+            let mut wire = MockWire::initialized_with_defaults(&print_defaults());
             wire.exchange(&SET_PARAMETERS, &ACK);
             wire.exchange(&print_parameters(), &ACK);
             let mut readback = print_parameters();
@@ -974,7 +1092,14 @@ mod tests {
         };
         assert_eq!(print().scan_timeout(), Duration::from_secs(300));
         assert_eq!(print().frame_bytes() / 2, 7_870_464);
-        for profile in [&profile(300), &profile(150), &one_line, &print()] {
+        for profile in [
+            &profile(300),
+            &profile(150),
+            &one_line,
+            &print(),
+            &CaptureProfile::overview(150).unwrap(),
+            &CaptureProfile::overview(300).unwrap(),
+        ] {
             let mut wire = MockWire::prepared(profile);
             let sample = [0x34, 0x12, 0xff, 0xff, 0x00, 0x08];
             for index in 0..=profile.blocks() {

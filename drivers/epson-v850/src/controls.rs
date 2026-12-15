@@ -113,6 +113,12 @@ pub fn capabilities() -> Capabilities {
     }
 }
 
+/// Optional RGB16 dry-holder overviews. These use a dedicated worker command
+/// and never change the area selected by an existing Settings value.
+pub fn holder_overview_profiles() -> Vec<Profile> {
+    geometry::OVERVIEW_PROFILES.to_vec()
+}
+
 /// Version 0.2.0-dev.3 supports both holder fields and no other source.
 pub fn holder_capabilities() -> Capabilities {
     Capabilities {

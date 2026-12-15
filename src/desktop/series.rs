@@ -1,4 +1,4 @@
-use super::{Workspace, egui, theme};
+use super::{Workspace, display_name, egui, theme};
 pub(super) use silvercraft::series::{Control, Outcome, Stop};
 use silvercraft::series::{Plan, scan_strip};
 use std::sync::Arc;
@@ -40,6 +40,25 @@ fn progress_text(saved: u32, total: Option<u32>, activity: &str) -> String {
     }
 }
 
+pub(super) fn summary(saved: u32, total: Option<u32>, outcome: &Outcome) -> String {
+    let saved = progress_text(saved, total, "");
+    let mut message = match &outcome.stop {
+        None => return format!("Series complete · {saved}"),
+        Some(Stop::Cancelled) => {
+            format!("Series stopped · {saved}. Check the film position before restarting.")
+        }
+        Some(Stop::CheckFilm(check)) => format!("Series stopped · {saved}. {check}"),
+        Some(Stop::Failed(error)) => format!("Series stopped · {saved}. {error}"),
+    };
+    if let Some((path, _)) = &outcome.last_saved {
+        message.push_str(&format!(
+            "\nLast saved TIFF · {} · The film may have moved since this scan.",
+            display_name(path)
+        ));
+    }
+    message
+}
+
 impl Setup {
     pub(super) fn for_folder(prefix: &str, first: u32) -> Self {
         Self {
@@ -75,10 +94,13 @@ impl Setup {
             ui.radio_value(&mut self.until_stopped, true, "Until stopped");
         });
         if self.until_stopped {
-            ui.label("Choose Stop series before the film leaves the rollers. The scanner cannot reliably detect the end of the strip.");
+            ui.strong("Unknown length · Choose Stop series before the film leaves the rollers.");
         } else {
-            ui.label("Only saved frames count. The film stays on the last requested frame.");
+            ui.label(
+                "Only saved frames count. If you request too many, the film can leave the rollers.",
+            );
         }
+        ui.label("A clear frame can be a blank exposure. A missing index can signal a transport problem. Neither confirms the end of the strip.");
         ui.separator();
         if infrared_available {
             ui.checkbox(&mut self.infrared, "Include infrared for every frame");
@@ -112,8 +134,8 @@ impl Setup {
         }
         ui.separator();
         ui.strong("Optical positioning");
-        ui.label("SilverCraft finds the first full frame in preview scans. The transport index cannot confirm alignment. An unclear leading edge stops the series.");
-        ui.label("If the series starts at index 0, SilverCraft can advance up to 2 extra frames. Each advance requires a preview showing blank leader.");
+        ui.label("SilverCraft checks the full scan before saving. The transport index cannot confirm alignment. An unclear edge stops the series.");
+        ui.label("Starting at index 0 allows up to 2 extra advances across optically clear film while searching for the first image.");
         ui.label("SilverCraft can adjust each frame forward up to 4 times, with a total limit of 240 fine steps per frame. It checks the image after each move.");
         ui.label(
             egui::RichText::new("Watch the film throughout the scan. Stop series lets the current operation finish. SilverCraft sends no eject command.")
@@ -124,6 +146,15 @@ impl Setup {
 }
 
 impl Workspace {
+    fn begin_series(&mut self, count: Option<u32>) -> Arc<Control> {
+        // Even a search that saves no TIFF can change the gate and focus.
+        self.invalidate_preview();
+        self.reported_focus = None;
+        let control = Arc::new(Control::new(count));
+        self.series = Some(Arc::clone(&control));
+        control
+    }
+
     fn start_series(&mut self, ctx: &egui::Context, count: Option<u32>) {
         if !self.can_start_series() {
             return;
@@ -135,8 +166,7 @@ impl Workspace {
         let first_number = self.folder_settings.next_number;
         let focus = self.capture_focus();
         let options = self.scan_options();
-        let control = Arc::new(Control::new(count));
-        self.series = Some(Arc::clone(&control));
+        let control = self.begin_series(count);
         let progress = ctx.clone();
         self.start_operation(ctx, "Scanning 35 mm color negatives…", move || {
             let plan = Plan {
@@ -210,6 +240,72 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::{Carrier, FrameSource, Operation};
+    use silvercraft::series::FilmCheck;
+
+    #[test]
+    fn stopping_during_leader_search_cannot_restore_an_old_gate_preview_or_focus() {
+        let ctx = egui::Context::default();
+        let mut tab = Workspace::new(&ctx, Default::default());
+        tab.source = FrameSource::Preview;
+        tab.frame_carrier = Some(Carrier::FilmStrip);
+        tab.reported_focus = Some(8);
+        tab.folder_settings.manual_focus = Some(12);
+        tab.folder_settings.next_number = 23;
+        let control = tab.begin_series(Some(3));
+        assert!(matches!(tab.source, FrameSource::Empty));
+        assert!(tab.frame_carrier.is_none() && tab.reported_focus.is_none());
+        assert_eq!(tab.folder_settings.manual_focus, Some(12));
+        assert!(Arc::ptr_eq(tab.series.as_ref().unwrap(), &control));
+
+        let (send, receive) = std::sync::mpsc::channel();
+        tab.operation = Some(receive);
+        send.send(Ok(Operation::SeriesFinished(Outcome {
+            last_saved: None,
+            stop: Some(Stop::CheckFilm(FilmCheck::ClearFilm { index: 2 })),
+        })))
+        .unwrap();
+        tab.poll_operation(&ctx);
+        assert!(tab.series.is_none() && tab.operation.is_none());
+        assert!(matches!(tab.source, FrameSource::Empty));
+        assert_eq!(tab.folder_settings.next_number, 23);
+        assert!(tab.status.contains("Clear film at index 2"));
+        assert!(tab.status.contains("0 of 3 frames saved"));
+        assert!(!tab.status.contains("Last saved TIFF"));
+    }
+
+    #[test]
+    fn stopped_run_distinguishes_the_observed_index_from_the_last_archive() {
+        let mut outcome = Outcome {
+            last_saved: Some(("roll/Frame - 023.tiff".into(), 23)),
+            stop: Some(Stop::CheckFilm(FilmCheck::ClearFilm { index: 4 })),
+        };
+        let status = summary(2, None, &outcome);
+        assert!(status.contains("Series stopped · 2 frames saved"));
+        assert!(status.contains("Clear film at index 4"));
+        assert!(status.contains("Last saved TIFF · Frame - 023.tiff"));
+        assert!(status.contains("film may have moved"));
+
+        outcome.stop = Some(Stop::Cancelled);
+        assert!(summary(2, Some(3), &outcome).contains("Check the film position"));
+        outcome.stop = None;
+        assert_eq!(
+            summary(2, Some(2), &outcome),
+            "Series complete · 2 of 2 frames saved"
+        );
+    }
+
+    #[test]
+    fn starting_a_series_keeps_an_open_archive_selected() {
+        let ctx = egui::Context::default();
+        let mut tab = Workspace::new(&ctx, Default::default());
+        let path = std::path::Path::new("synthetic.tiff");
+        tab.source = FrameSource::File(path.into());
+        tab.reported_focus = Some(1);
+        tab.begin_series(None);
+        assert_eq!(tab.selected_path(), Some(path));
+        assert!(tab.reported_focus.is_none());
+    }
 
     #[test]
     fn preview_uses_folder_naming_and_guards_the_number_range() {
@@ -252,13 +348,13 @@ mod tests {
     #[test]
     fn series_dialog_keeps_the_footer_in_view_in_both_themes() {
         for appearance in [egui::Theme::Light, egui::Theme::Dark] {
-            for scale in [1.0, 2.0] {
+            for (scale, until_stopped) in [(1.0, false), (1.0, true), (2.0, false), (2.0, true)] {
                 let ctx = egui::Context::default();
                 theme::install(&ctx);
                 ctx.set_theme(appearance);
                 let mut tab = Workspace::new(&ctx, Default::default());
                 tab.series_setup = Some(Setup {
-                    until_stopped: true,
+                    until_stopped,
                     ..Setup::default()
                 });
                 let screen =

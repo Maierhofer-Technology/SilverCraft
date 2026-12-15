@@ -4,11 +4,17 @@ use crate::{
     calibration::{
         CALIBRATION_ROW_BYTES, CALIBRATION_ROWS, SENSOR_COLUMNS, ShadingCalibration, decode_shading,
     },
-    controls::{Channels, Settings, capabilities, geometry, infrared_capabilities},
+    controls::{
+        Channels, Settings, capabilities, geometry, high_resolution_strip_capabilities,
+        infrared_capabilities,
+    },
     focus::{self, FocusStatus, FocusVerification},
     identity_transaction::{poll_completion_status, prefix, wait_for_completion},
     transport::{IdentifiedScanner, Transport},
-    worker::{LEFT_EXIT_STATUS, STARTUP_STATUS, is_empty_gate, is_mounted_slide},
+    worker::{
+        INSERTED_STRIP_17, LEFT_EXIT_STATUS, STARTUP_STATUS, is_empty_gate, is_mounted_slide,
+        validate_high_resolution_strip,
+    },
 };
 use scanner_interface::RawFrame;
 use std::{io, thread, time::Duration};
@@ -17,6 +23,9 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(2);
 const BULK_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_READY_POLLS: usize = 16;
+// Only the separate 5,000 ppi strip pass waits after each completed image
+// block. The overall high-resolution USB deadline still includes these pauses.
+const STRIP_BLOCK_PAUSE: Duration = Duration::from_millis(150);
 const READY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const TEST_UNIT_READY: [u8; 6] = [0; 6];
 const CONFIG_QUERY_RESPONSE: [u8; 32] = [
@@ -60,6 +69,7 @@ pub(crate) fn capture_mounted(scanner: IdentifiedScanner) -> io::Result<CurrentF
 
 #[derive(Clone, Copy)]
 enum CaptureMode {
+    HighResolutionStrip { expected_index: u8, focus: u8 },
     CurrentGate(Option<u8>),
     Mounted,
     InfraredStrip,
@@ -86,6 +96,46 @@ pub fn capture_configured(
 /// The channel grids have equal dimensions. Optical registration is unverified.
 pub fn capture_infrared_strip(scanner: IdentifiedScanner) -> io::Result<CurrentFrame> {
     capture_mode(scanner, CaptureMode::InfraredStrip, Settings::default())
+}
+
+/// One stationary high-resolution RGB16 exposure with fixed 100% settings.
+pub(crate) fn capture_high_resolution_strip(
+    scanner: IdentifiedScanner,
+    expected_index: u8,
+    focus: u8,
+) -> io::Result<CurrentFrame> {
+    capture_mode(
+        scanner,
+        CaptureMode::HighResolutionStrip {
+            expected_index,
+            focus,
+        },
+        high_resolution_strip_capabilities().settings,
+    )
+}
+
+/// The post-D1 status may differ only at the requested focus byte. This
+/// stricter check is local to this operation and cannot enable film transport.
+fn high_resolution_gate(
+    usb: &mut impl Transport,
+    expected_index: u8,
+    expected_focus: u8,
+) -> io::Result<FocusStatus> {
+    let raw = crate::film_transport::read_film_status(usb)?;
+    let mut expected = INSERTED_STRIP_17;
+    expected[3] = expected_focus;
+    if raw != expected || raw[2] != expected_index {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The 5000 ppi strip position or focus differs from the measured state. Inspect the gate before another request.",
+        ));
+    }
+    Ok(FocusStatus {
+        current: raw[3],
+        minimum: 1,
+        maximum: raw[4],
+        relative_index: raw[2],
+    })
 }
 
 fn capture_mode(
@@ -217,7 +267,9 @@ fn set_image_mode(
     // The setup still uses the three existing RGB channel keys.
     let channel_mode = match mode {
         CaptureMode::InfraredStrip => 0x90,
-        CaptureMode::Mounted | CaptureMode::CurrentGate(_) => 0x80,
+        CaptureMode::Mounted
+        | CaptureMode::CurrentGate(_)
+        | CaptureMode::HighResolutionStrip { .. } => 0x80,
     };
     write_command_data(
         usb,
@@ -270,7 +322,19 @@ fn acquire_image_bytes(
         ));
     }
     let high_resolution = settings.resolution_ppi != 1250;
-    if high_resolution
+    if let CaptureMode::HighResolutionStrip {
+        expected_index,
+        focus,
+    } = mode
+    {
+        validate_high_resolution_strip(expected_index, focus)?;
+        if settings != high_resolution_strip_capabilities().settings {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "The high-resolution strip profile has fixed RGB16 capture settings.",
+            ));
+        }
+    } else if high_resolution
         && (!matches!(mode, CaptureMode::Mounted) || settings.relative_exposure_percent != 100)
     {
         return Err(io::Error::new(
@@ -280,6 +344,16 @@ fn acquire_image_bytes(
     }
     wait_for_scan_phase(usb, "initial readiness")?;
     let before_scan = match mode {
+        CaptureMode::HighResolutionStrip {
+            expected_index,
+            focus,
+        } => {
+            high_resolution_gate(usb, expected_index, 0)?;
+            setup_profile(usb, settings, mode)?;
+            high_resolution_gate(usb, expected_index, 0)?;
+            focus::request_absolute(usb, focus)?;
+            Some(high_resolution_gate(usb, expected_index, focus)?)
+        }
         CaptureMode::Mounted => {
             let first = require_mounted(usb)?;
             setup_profile(usb, settings, mode)?;
@@ -333,7 +407,7 @@ fn acquire_image_bytes(
             ));
         }
         return Err(io::Error::other(
-            "The reflecta rejected scan start (0x1b, status 0x02). No retry. Once idle, restart the scanner and reconnect it. Check the strip before scanning.",
+            "The reflecta rejected scan start (0x1b, status 0x02). No retry. Once idle, clear the left exit before restarting. The scanner can eject the strip. Reload, reconnect and check alignment.",
         ));
     }
     expect_status(0x1b, start, 0x00)?;
@@ -378,20 +452,37 @@ fn acquire_image_bytes(
     let mut remaining = if infrared { 4 } else { 3 } * height;
     let row_bytes = 2 + payload;
     let mut image = Vec::with_capacity((row_bytes * remaining) as usize);
+    let total_rows = remaining;
+    let paced = matches!(mode, CaptureMode::HighResolutionStrip { .. });
     while remaining > 0 {
         let rows = remaining.min(u32::from(u8::MAX)) as u8;
-        image.extend(read_command_data(
-            usb,
-            read_rows(rows),
-            row_bytes * u32::from(rows),
-        )?);
+        let block = read_command_data(usb, read_rows(rows), row_bytes * u32::from(rows))
+            .map_err(|error| {
+                if !paced {
+                    return error;
+                }
+                let done = total_rows - remaining;
+                io::Error::new(
+                    error.kind(),
+                    format!("Image read after {done} of {total_rows} channel rows failed. No retry. {error}"),
+                )
+            })?;
+        image.extend(block);
         remaining -= u32::from(rows);
+        if paced {
+            thread::sleep(STRIP_BLOCK_PAUSE);
+        }
     }
     let focus = before_scan.map(|before_scan| FocusVerification {
-        requested: before_scan.current, // set_and_verify required equality with the request.
+        requested: before_scan.current, // The pre-scan readback must equal the request.
         before_scan,
         after_scan: wait_for_scan_phase(usb, "before the post-scan focus read")
-            .and_then(|()| focus::read_status(usb))
+            .and_then(|()| match mode {
+                CaptureMode::HighResolutionStrip { expected_index, .. } => {
+                    high_resolution_gate(usb, expected_index, 0)
+                }
+                _ => focus::read_status(usb),
+            })
             .map_err(|error| error.to_string()),
         release_warning: None,
     });
@@ -1619,5 +1710,253 @@ mod tests {
         assert!(decode_rows(b"RRaaRRbbBBccGGdd", 1, 1, true).is_err());
         assert!(decode_rows(b"XXaaRRbbBBccGGdd", 1, 1, true).is_err());
         assert!(decode_rows(&wire[..12], 1, 1, false).is_err());
+    }
+
+    fn strip_mode(focus: u8) -> CaptureMode {
+        CaptureMode::HighResolutionStrip {
+            expected_index: 0,
+            focus,
+        }
+    }
+
+    fn high_resolution_strip_profile() -> Settings {
+        Settings {
+            resolution_ppi: 5000,
+            ..Settings::default()
+        }
+    }
+
+    fn high_resolution_strip_start(position: u8, status: u8) -> Fixture {
+        let mut usb = Fixture::default();
+        let initial = [0, 0, 0, 0, 30, 0, 0x0d, 0x17];
+        usb.statuses.push_back(0);
+        usb.receive(8, Some(&initial));
+        usb.statuses.extend([0, 0]);
+        usb.receive(32, Some(&CONFIG_QUERY_RESPONSE));
+        usb.statuses.push_back(0);
+        usb.statuses.extend([0; 18]);
+        usb.statuses.push_back(0);
+        usb.receive(8, Some(&initial));
+        usb.statuses.extend([0; 3]);
+        usb.receive(8, Some(&[0, 0, 0, position, 30, 0, 0x0d, 0x17]));
+        usb.statuses.push_back(status);
+        usb
+    }
+
+    fn high_resolution_strip_calibration(width: u16, height: u16) -> Fixture {
+        let mut usb = high_resolution_strip_start(1, 0);
+        usb.statuses.push_back(0);
+        let mut calibration = Vec::new();
+        for _ in 0..35 {
+            for tag in [b"RR", b"GG", b"BB", b"II"] {
+                calibration.extend_from_slice(tag);
+                calibration.extend(2111u16.to_le_bytes().repeat(7185));
+            }
+        }
+        queue_payload(&mut usb, &calibration);
+        usb.statuses.push_back(0);
+        let mut mask = vec![0x70; 7185];
+        mask[35..35 + width as usize].fill(0);
+        usb.receive(7185, Some(&mask));
+        let geometry = [width, height, width * 2].map(u16::to_le_bytes);
+        let mut reply = [0; 18];
+        reply[..6].copy_from_slice(geometry.as_flattened());
+        usb.receive(18, Some(&reply));
+        usb.statuses.push_back(0);
+        usb
+    }
+
+    #[test]
+    fn high_resolution_strip_rejects_mismatches_before_exposure() {
+        for p in 0..=u8::MAX {
+            if matches!(p, 1 | 8) {
+                continue;
+            }
+            let mut usb = Fixture::default();
+            assert!(
+                acquire_image_bytes(&mut usb, strip_mode(p), high_resolution_strip_profile())
+                    .is_err()
+            );
+            assert!(usb.commands.is_empty());
+        }
+        for settings in [
+            Settings::default(),
+            Settings {
+                resolution_ppi: 2500,
+                ..Settings::default()
+            },
+            Settings {
+                relative_exposure_percent: 125,
+                ..high_resolution_strip_profile()
+            },
+        ] {
+            let mut usb = Fixture::default();
+            assert!(acquire_image_bytes(&mut usb, strip_mode(1), settings).is_err());
+            assert!(usb.commands.is_empty());
+        }
+        for p in [1, 8] {
+            for index in [0, 2, 3] {
+                for byte in 0..8 {
+                    let mut usb = high_resolution_strip_start(p, 2);
+                    usb.chunks[index].1.as_mut().unwrap()[byte] ^= 1;
+                    assert!(
+                        acquire_image_bytes(
+                            &mut usb,
+                            strip_mode(p),
+                            high_resolution_strip_profile()
+                        )
+                        .is_err()
+                    );
+                    assert!(usb.commands.iter().all(|c| c[0] != 0x1b));
+                    assert_eq!(
+                        usb.commands.iter().filter(|c| c[0] == 0xd1).count(),
+                        usize::from(index == 3)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_resolution_strip_matches_the_fixed_mounted_profile_plus_one_focus_only() {
+        let gate = crate::worker::E3_17_MOUNTED_AFTER_SCAN_STATUS;
+        let mut reference = profile_fixture(Some(gate), gate, None, 2);
+        let _ = acquire_image_bytes(
+            &mut reference,
+            CaptureMode::Mounted,
+            high_resolution_strip_profile(),
+        )
+        .unwrap_err();
+        for p in [1, 8] {
+            let mut usb = high_resolution_strip_start(p, 2);
+            let error =
+                acquire_image_bytes(&mut usb, strip_mode(p), high_resolution_strip_profile())
+                    .unwrap_err();
+            assert!(error.to_string().contains("0x02"));
+            assert!(usb.high_resolution);
+            let mut expected = reference.commands.clone();
+            let start = expected.pop().unwrap();
+            assert_eq!(start, [0x1b, 0, 0, 0, 1, 0]);
+            expected.extend([
+                vec![0xd1, 0, 0, 0, 4, 0, 0x10, p, 0, 0],
+                vec![0; 6],
+                vec![0xdd, 0, 0, 0, 8, 0],
+                start,
+            ]);
+            assert_eq!(usb.commands, expected);
+            assert!(usb.statuses.is_empty() && usb.chunks.is_empty());
+        }
+    }
+
+    #[test]
+    fn high_resolution_strip_rejects_bad_calibration_dimensions_and_short_reads() {
+        for (w, h, opcode) in [(7100, 4784, 0x18), (7101, 4783, 0x0f), (7101, 4784, 0x08)] {
+            let mut usb = high_resolution_strip_calibration(w, h);
+            if opcode == 0x08 {
+                usb.statuses.extend([1, 0]);
+                usb.chunks.push_back((16384, Some(vec![0; 16383])));
+            }
+            assert!(
+                acquire_image_bytes(&mut usb, strip_mode(1), high_resolution_strip_profile())
+                    .is_err()
+            );
+            assert_eq!(usb.commands.last().unwrap()[0], opcode);
+            assert_eq!(usb.commands.iter().filter(|c| c[0] == 0x1b).count(), 1);
+            assert_eq!(usb.commands.iter().filter(|c| c[0] == 0xd1).count(), 1);
+        }
+    }
+
+    #[test]
+    fn high_resolution_strip_busy_image_block_never_replays_or_opens_its_gate() {
+        for successful in [0u32, 1, 2] {
+            let mut usb = high_resolution_strip_calibration(7101, 4784);
+            for _ in 0..successful {
+                usb.receive(255 * 14204, None);
+            }
+            usb.statuses.push_back(8);
+            let start = std::time::Instant::now();
+            let e = acquire_image_bytes(&mut usb, strip_mode(1), high_resolution_strip_profile())
+                .unwrap_err();
+            assert!(start.elapsed() >= STRIP_BLOCK_PAUSE * successful);
+            assert!(
+                e.to_string()
+                    .contains(&format!("after {} of 14352 channel rows", successful * 255))
+            );
+            assert!(
+                e.to_string()
+                    .contains("Command 0x08 returned status 0x08, expected 0x01")
+            );
+            assert_eq!(usb.commands.iter().filter(|c| c[0] == 0xd1).count(), 1);
+            assert_eq!(usb.commands.iter().filter(|c| c[0] == 0x1b).count(), 1);
+            assert_eq!(
+                usb.commands
+                    .iter()
+                    .filter(|c| c[0] == 0x08 && c[4] == 255)
+                    .count(),
+                successful as usize + 1
+            );
+            assert_eq!(
+                usb.gates
+                    .iter()
+                    .filter(|q| q[4..] == (255u32 * 14204).to_le_bytes())
+                    .count(),
+                successful as usize
+            );
+            assert_eq!(usb.commands.last().unwrap(), &[8, 0, 0, 0, 255, 0]);
+            assert!(usb.statuses.is_empty() && usb.chunks.is_empty());
+        }
+    }
+    #[test]
+    fn high_resolution_strip_full_synthetic_image_has_one_start_one_focus_and_exact_geometry() {
+        let mut usb = high_resolution_strip_calibration(7101, 4784);
+        let mut lines = Vec::new();
+        for (tag, word) in [(b"GG", 0x4567u16), (b"BB", 0x89ab), (b"RR", 0x0123)] {
+            lines.extend_from_slice(tag);
+            lines.extend(word.to_le_bytes().repeat(7101));
+        }
+        let mut remaining = 4784;
+        while remaining > 0 {
+            let n = remaining.min(85);
+            queue_payload(&mut usb, &lines.repeat(n));
+            remaining -= n;
+        }
+        usb.statuses.push_back(0);
+        usb.receive(8, Some(&[0, 0, 0, 0, 30, 0, 0x0d, 0x17]));
+        let started = std::time::Instant::now();
+        let result =
+            acquire_image_bytes(&mut usb, strip_mode(1), high_resolution_strip_profile()).unwrap();
+        assert!(started.elapsed() >= STRIP_BLOCK_PAUSE * 57);
+        assert_eq!(
+            usb.commands
+                .iter()
+                .filter(|c| c[0] == 8 && c[4] == 255)
+                .count(),
+            56
+        );
+        assert_eq!(
+            usb.commands
+                .iter()
+                .filter(|c| c[0] == 8 && c[4] == 72)
+                .count(),
+            1
+        );
+        assert_eq!((result.width, result.height), (7101, 4784));
+        assert_eq!(result.shading.as_ref().unwrap().columns().len(), 7101);
+        let verified = result.focus.unwrap();
+        assert_eq!(verified.before_scan.current, 1);
+        assert_eq!(verified.after_scan.unwrap().current, 0);
+        assert_eq!(usb.commands.iter().filter(|c| c[0] == 0xd1).count(), 1);
+        assert_eq!(usb.commands.iter().filter(|c| c[0] == 0x1b).count(), 1);
+        assert_eq!(usb.commands.iter().filter(|c| c[0] == 0xdd).count(), 4);
+        assert!(usb.statuses.is_empty() && usb.chunks.is_empty());
+        let img = decode_color_rows(&result.image, result.width, result.height).unwrap();
+        assert_eq!(img.samples().len(), 101_913_552);
+        assert!(
+            img.samples()
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|v| *v == [0x0123, 0x4567, 0x89ab])
+        );
     }
 }

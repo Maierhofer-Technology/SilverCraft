@@ -6,13 +6,13 @@ This Rust backend discovers candidates for the Epson Perfection V800, V850 Pro, 
 
 ## Install with SilverCraft
 
-Open **Settings → Drivers** in SilverCraft, install or update the Epson package and reconnect the scanner. Version 0.2.1 is the first stable worker with native RGB16 acquisition. The 0.1.x packages provide offline planning only. [Driver releases](https://github.com/Maierhofer-Technology/epson-v850/releases) contain protocol 1 workers for Intel and ARM on macOS, Windows, and Linux, plus `SHA256SUMS`. Hardware testing covered one GT-X980 with firmware 1.11 on Intel macOS.
+Open **Settings → Drivers** in SilverCraft, install or update the Epson package and reconnect the scanner. Version 0.3.0 adds two optional dry-holder overviews. Use a SilverCraft version that supports holder overviews to select these profiles. The standard RGB16 capture profiles introduced in 0.2.1 remain available. The 0.1.x packages provide offline planning only. [Driver releases](https://github.com/Maierhofer-Technology/epson-v850/releases) contain protocol 1 workers for Intel and ARM on macOS, Windows, and Linux, plus `SHA256SUMS`. Hardware testing covered one GT-X980 with firmware 1.11 on Intel macOS.
 
 Select **Film holder** to capture the standard area or a high-resolution center crop. Select **Paper photo** for a 300 ppi print on the glass. Check the [field sizes and resolution choices](#verified-capture-controls) before starting. Native infrared capture remains unverified.
 
 ## Check the driver without a scanner
 
-[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main` on Ubuntu x86-64 with read-only repository access. The [shared checks](.github/actions/verify/action.yml) install Rust 1.99.1, verify formatting and run Clippy with warnings denied and the locked tests with and without `device`. The [offline worker tests](tests/offline_worker.rs) run the executable and parse its JSON. They check all eight dry-holder presets and the print preset, including geometry and transfer block sizes. A synthetic infrared plan must still report capture as unverified. These checks require no USB device.
+[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main` on Ubuntu x86-64 with read-only repository access. The [shared checks](.github/actions/verify/action.yml) install Rust 1.99.1, verify formatting and run Clippy with warnings denied and the locked tests with and without `device`. The [offline worker tests](tests/offline_worker.rs) run the executable and parse its JSON. They check all eight dry-holder crop presets, the print preset and both separate holder overview profiles, including geometry and transfer block sizes. A synthetic infrared plan must still report capture as unverified. These checks require no USB device.
 
 The default `device` feature builds the worker and its native USB implementation. Set `default-features = false` in the host dependency to use device matching, offline planning, holder geometry and the wire types. For a matching local setup, place [the pinned scanner-interface source](https://github.com/Maierhofer-Technology/SilverCraft/tree/2bdc67bddb183ddad46715761dfd1b0b97037013/drivers/scanner-interface) in a sibling directory named `scanner-interface` and select Rust 1.99.1.
 
@@ -34,7 +34,7 @@ After reviewing a stable tag, a maintainer can select it and enable `publish_rel
 
 ## Worker protocol 1
 
-The commands `--version`, `--protocol`, `--capabilities`, `--capture-controls` and `--plan` do not contact a scanner. The `holder_rgb16_ppi` and `reflective_rgb16_ppi` arrays list the available resolutions for each source. The original `capture_verified` flag remains false because an arbitrary offline scan plan does not establish a capture profile. Infrared acquisition remains unverified.
+The commands `--version`, `--protocol`, `--capabilities`, `--capture-controls`, `--holder-overview-controls` and `--plan` do not contact a scanner. The `holder_rgb16_ppi` and `reflective_rgb16_ppi` arrays list the available resolutions for each source. The original `capture_verified` flag remains false because an arbitrary offline scan plan does not establish a capture profile. Infrared acquisition remains unverified.
 
 When started without arguments the worker reads one newline-terminated JSON request of at most 4,096 bytes from standard input. The following examples use a placeholder location. A host obtains the current location from the USB inventory and starts a fresh worker for each request.
 
@@ -50,7 +50,7 @@ Standard output starts with one newline-terminated JSON reply. An identity reply
 
 ### Verified capture controls
 
-In 0.2.1, `--capture-controls` reports package defaults, selectable fields and measured profiles, including device pixel coordinates and rows per transfer block. The source and resolution determine the physical crop. All fields use interleaved RGB with 16 bits per channel. Unsupported combinations and unknown settings are rejected before USB access.
+Since 0.2.1, `--capture-controls` reports package defaults, selectable fields and measured profiles, including device pixel coordinates and rows per transfer block. The source and resolution determine the physical crop. All fields use interleaved RGB with 16 bits per channel. Unsupported combinations and unknown settings are rejected before USB access.
 
 | Field | Physical size | Available resolutions |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ In 0.2.1, `--capture-controls` reports package defaults, selectable fields and m
 
 **The center crop excludes the outer part of the standard field.** It does not locate a frame or change position with the film. On the 300 ppi preview it starts at (201, 365) and measures 432 × 288 pixels. A host can show this area with `CENTER_35MM_ON_300PPI`.
 
-The host resolves the capture rectangle with `settings.profile()?.geometry` and the field label with `settings.profile()?.field.label()`. The `resolutions_ppi` and `profiles` arrays always refer to the dry holder. The glass field has separate `reflective_resolutions_ppi` and `reflective_profiles` arrays. Compare worker reports with `controls::capabilities()` for 0.2.1 and 0.2.0-dev.4. The earlier holder-only development builds use `controls::holder_capabilities()` for dev.3 or `controls::legacy_capabilities()` for dev.2.
+The host resolves the capture rectangle with `settings.profile()?.geometry` and the field label with `settings.profile()?.field.label()`. The `resolutions_ppi` and `profiles` arrays always refer to the dry holder. The glass field has separate `reflective_resolutions_ppi` and `reflective_profiles` arrays. Compare worker reports with `controls::capabilities()` for 0.3.0, 0.2.1 and 0.2.0-dev.4. The earlier holder-only development builds use `controls::holder_capabilities()` for dev.3 or `controls::legacy_capabilities()` for dev.2.
 
 ```json
 {"protocol":1,"location":"test:1","operation":{"command":"capture_configured","settings":{"resolution_ppi":300,"source":"dry_holder","channels":"interleaved_rgb","bits_per_channel":16}}}
@@ -73,6 +73,16 @@ The original `capture` request always uses the dry holder. To scan a print, remo
 ```
 
 Both sources require identical readback of all 64 parameter bytes before the scan starts. The [Epson ESC/I command specification, section 4.32](https://stephan.win31.de/perf1200.pdf#page=53) describes the field layout for an earlier model. The driver preserves measured GT-X980 tone selectors internally and sends the focus command only for the dry holder. Their physical units and other combinations have not been established for this scanner.
+
+### Optional dry-holder overview
+
+Version 0.3.0 adds a fixed RGB16 overview for locating film in a dry holder. Remove the white document mat and place the holder according to the [Epson instructions](https://files.support.epson.com/docid/cpd4/cpd41530/helpcontents.html). Both profiles start at device coordinates (0, 0) and cover approximately 149.01 × 246.38 mm. The raster measures 880 × 1,455 pixels at 150 ppi or 1,760 × 2,910 at 300 ppi. The reported transparency area extends five and ten pixels farther to the right, respectively. Check the image for clipped edges before choosing a crop. The driver does not identify individual slots.
+
+Query `--holder-overview-controls` offline and compare the JSON array with `controls::holder_overview_profiles()`. Older packages lack this optional command. Enable only matching profiles and check the returned dimensions against the selected `overview` field. The dry-holder `capture` and `capture_configured` requests still return the standard 416 × 508 crop at 150 ppi or 832 × 1,016 at 300 ppi. Neither the existing capability reports nor the settings format change.
+
+```json
+{"protocol":1,"location":"test:1","operation":{"command":"capture_holder_overview","resolution_ppi":150}}
+```
 
 ## Scan planning
 
@@ -96,6 +106,14 @@ On December 8, 2026, the macOS I/O Registry on an Intel Mac listed `Epson Perfec
 On December 14, 2026, an initial scan attempt on Intel macOS stopped at a mismatched scan header. The cause remains unknown. After a successful identity and status check, separate 150 and 300 ppi acquisitions returned the expected headers and all 633,984 and 2,535,936 RGB samples, respectively. Neither required a power cycle.
 
 The driver checks for the exact measured ready state. If only the documented warm-up bit differs, it polls status for up to 15 seconds before giving up. It sends the scan start command once and rejects busy, failed, or unfamiliar headers. The warm-up and failure paths were tested with synthetic responses. The framing and status bits follow [Epson ESC/I sections 3.3–3.4 and 4.30–4.34](https://stephan.win31.de/perf1200.pdf#page=13).
+
+## Dry-holder overview observation
+
+On December 15, 2026, an isolated native build tested the GT-X980 with firmware 1.11 and a loaded slide holder. The first 150 ppi start returned status 0x92. The cause remains unknown. After a wait, a separate request returned 121 acknowledged blocks of 63,360 bytes and a final 15,840 bytes in 51.223 seconds from scan start. The 150 ppi transfer used twelve rows per intermediate block. All 3,841,200 RGB16 samples matched the decoded TIFF.
+
+At 300 ppi, one start returned 484 acknowledged blocks of 63,360 bytes and a final block of the same size in 72.174 seconds. Each block contained six rows. All 15,364,800 RGB16 samples matched the decoded TIFF. These observations establish the raster and transfer layout on one scanner. Exact slot positions, coverage of other holders and optical resolving power remain unverified.
+
+Before initialization, the worker verifies the measured base grid, resolution range, line limit and transparency dimensions from FS I. It checks the initialized processing defaults, selects dry-holder focus, verifies the full parameter readback and waits 750 ms before checking holder readiness. It permits one scan start with a 300-second transfer timeout and rejects unexpected headers or incomplete raster blocks.
 
 ## Higher-resolution holder observations
 

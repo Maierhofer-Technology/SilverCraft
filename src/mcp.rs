@@ -49,6 +49,35 @@ fn epson_ppi(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     ppi_choices(epson_v850::HOLDER_RESOLUTIONS, 300)
 }
 
+const DEFAULT_OVERVIEW_PPI: u32 = 150;
+
+fn overview_default() -> Option<u32> {
+    Some(DEFAULT_OVERVIEW_PPI)
+}
+
+fn epson_default() -> Option<u32> {
+    Some(300)
+}
+
+fn reflecta_default() -> Option<u32> {
+    Some(1250)
+}
+
+fn overview_ppi(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let values: Vec<_> = epson_v850::controls::holder_overview_profiles()
+        .iter()
+        .map(|profile| profile.resolution_ppi)
+        .collect();
+    ppi_choices(&values, DEFAULT_OVERVIEW_PPI)
+}
+
+fn slot_selection(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type":"array", "minItems":1, "maxItems":12, "uniqueItems":true,
+        "items":{"type":"integer", "minimum":1, "maximum":12}
+    })
+}
+
 fn reflecta_ppi(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     ppi_choices(crate::recipes::SLIDE_RESOLUTIONS, 1250)
 }
@@ -66,10 +95,13 @@ struct ScanArgs {
     filename: String,
     /// Require a mounted slide. Disable strip controls and manual focus.
     mounted_slide: Option<bool>,
-    /// Scanner sampling resolution. Use 1250 ppi for a strip frame.
+    /// Strip frames use 1250 ppi. Only a verified high_resolution_strip_profile
+    /// also accepts 5000 ppi at the measured starting position with focus 1 or 8.
+    #[serde(default = "reflecta_default")]
     #[schemars(schema_with = "reflecta_ppi")]
     resolution_ppi: Option<u32>,
     /// Relative RGB exposure request for a mounted slide at 1250 ppi only.
+    #[serde(default)]
     #[schemars(schema_with = "slide_percent")]
     exposure_percent: Option<u8>,
     /// Optional manual focus, 1 through 30 on the measured filmstrip.
@@ -88,6 +120,7 @@ struct EpsonScanArgs {
     /// A new .tif or .tiff filename in the output directory.
     filename: String,
     /// Dry-holder sampling. At 3200 ppi and above only the 36.58 × 24.38 mm center is captured.
+    #[serde(default = "epson_default")]
     #[schemars(schema_with = "epson_ppi")]
     resolution_ppi: Option<u32>,
 }
@@ -99,6 +132,69 @@ struct EpsonPrintArgs {
     location: Option<String>,
     /// A new .tif or .tiff filename in the output directory.
     filename: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OverviewArgs {
+    /// Host USB location. Omit only for a unique matching scanner.
+    location: Option<String>,
+    /// A new .tif or .tiff filename directly in the output directory.
+    filename: String,
+    /// Sampling resolution for the full holder field.
+    #[serde(default = "overview_default")]
+    #[schemars(schema_with = "overview_ppi")]
+    resolution_ppi: Option<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct InspectSlidesArgs {
+    /// An original SilverCraft Epson holder overview filename in the output directory.
+    filename: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ExportSlidesArgs {
+    /// An original SilverCraft Epson holder overview filename in the output directory.
+    filename: String,
+    /// Portable filename prefix for new RGB16 slide TIFFs in the same directory.
+    prefix: String,
+    /// Start numbering here. Defaults to 1. Skip occupied filenames and sidecars.
+    #[schemars(range(min = 1))]
+    first_number: Option<u32>,
+    /// Explicit operator choices, in export order. Omit for automatic selection.
+    #[serde(default)]
+    #[schemars(schema_with = "slot_selection")]
+    slots: Option<Vec<u32>>,
+}
+
+impl ExportSlidesArgs {
+    fn validate(&self, dir: &Path) -> io::Result<u32> {
+        let first = self.first_number.unwrap_or(1);
+        if first == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a positive first number.",
+            ));
+        }
+        output_path(dir, &crate::naming::filename(&self.prefix, first)?)?;
+        if let Some(slots) = &self.slots
+            && (slots.is_empty()
+                || slots.len() > 12
+                || slots
+                    .iter()
+                    .enumerate()
+                    .any(|(i, n)| !(1..=12).contains(n) || slots[..i].contains(n)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose one or more distinct slide positions from 1 through 12.",
+            ));
+        }
+        Ok(first)
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -197,6 +293,103 @@ fn output_path(dir: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(dir.join(name))
 }
 
+// serve() stores the canonical output directory. Recheck it before accepting
+// an overview so a replaced folder cannot redirect a subsequent request.
+fn holder_path(dir: &Path, filename: &str) -> io::Result<PathBuf> {
+    let path = output_path(dir, filename)?;
+    if dir.canonicalize()? != dir || !dir.is_dir() {
+        return Err(io::Error::other(
+            "The configured output directory changed. Restart the server.",
+        ));
+    }
+    Ok(path)
+}
+
+fn overview_input(dir: &Path, filename: &str) -> io::Result<PathBuf> {
+    let path = holder_path(dir, filename)?;
+    if !path.symlink_metadata()?.file_type().is_file() || path.canonicalize()?.parent() != Some(dir)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose a regular overview TIFF in the output directory. Links are not allowed.",
+        ));
+    }
+    Ok(path)
+}
+
+// File and worker errors can contain private absolute locations. Report
+// logical filenames and never serialize the core's saved PathBuf directly.
+fn public_error(message: String) -> String {
+    if message.contains(['/', '\\']) {
+        "Operation failed. Check the local files, output directory and driver.".into()
+    } else {
+        message
+    }
+}
+
+fn slide_payload(outcome: crate::holder::Outcome) -> serde_json::Value {
+    let saved: Vec<_> = outcome
+        .saved
+        .into_iter()
+        .map(|file| {
+            serde_json::json!({
+                "slot": file.slot, "number": file.number,
+                "filename": file.path.file_name().and_then(|name| name.to_str()),
+                "report": file.report,
+            })
+        })
+        .collect();
+    serde_json::json!({"completed": saved.len(), "saved": saved, "stop": outcome.stop.map(public_error)})
+}
+
+fn strip_payload(completed: u32, mut outcome: crate::series::Outcome) -> serde_json::Value {
+    use crate::series::Stop;
+    let message = match &mut outcome.stop {
+        Some(Stop::CheckFilm(check)) => Some(format!(
+            "{check} Inspect the film gate before any further advance."
+        )),
+        Some(Stop::Cancelled) => {
+            Some("Series canceled. Inspect the film gate before any further advance.".into())
+        }
+        Some(Stop::Failed(reason)) => {
+            *reason = public_error(std::mem::take(reason));
+            Some(
+                "Series stopped. Check the reported error and the film position before advancing."
+                    .into(),
+            )
+        }
+        None => None,
+    };
+    let last = outcome
+        .last_saved
+        .as_ref()
+        .and_then(|(path, _)| path.file_name())
+        .and_then(|name| name.to_str());
+    serde_json::json!({
+        "completed": completed, "last_filename": last, "stop": outcome.stop, "message": message,
+    })
+}
+
+// Preserve verified files in partial results while signaling an MCP error.
+fn structured_result(result: io::Result<serde_json::Value>) -> CallToolResult {
+    match result {
+        Ok(payload) if !payload["stop"].is_null() => CallToolResult::structured_error(payload),
+        Ok(payload) => CallToolResult::structured(payload),
+        Err(error) => CallToolResult::structured_error(serde_json::json!({
+            "message": public_error(error.to_string())
+        })),
+    }
+}
+
+async fn run_structured(
+    work: impl FnOnce() -> io::Result<serde_json::Value> + Send + 'static,
+) -> Result<CallToolResult, ErrorData> {
+    let result = tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| ErrorData::internal_error("The operation worker stopped.", None))?;
+    Ok(structured_result(result))
+}
+
 fn tool_result<T: serde::Serialize>(result: io::Result<T>) -> Result<CallToolResult, ErrorData> {
     Ok(match result {
         Ok(data) => CallToolResult::success(vec![ContentBlock::text(
@@ -233,7 +426,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Scan a strip frame on the reflecta RPS 10M at 1250 ppi. Set infrared to true to require an additional IR image at focus 1. For a mounted slide, set mounted_slide to true and omit focus and infrared. Starts one optical scan without film transport and saves a verified new RGB16 TIFF."
+        description = "Scan one stationary reflecta RPS 10M frame into a new verified RGB16 TIFF. Strips default to 1250 ppi with optional infrared at focus 1. A verified high_resolution_strip_profile permits 5000 ppi RGB at the measured initial position with explicit focus 1 or 8. For a mounted slide, set mounted_slide to true and omit focus and infrared. No film transport."
     )]
     async fn scan_current_frame(
         &self,
@@ -303,6 +496,62 @@ impl Server {
     }
 
     #[tool(
+        description = "Scan the complete Epson V850 holder for twelve mounted 35 mm slides. Remove the white document mat and align the holder before scanning. Saves one uncropped RGB16 overview. Use inspect_slides before exporting individual TIFFs.",
+        annotations(idempotent_hint = false)
+    )]
+    async fn scan_epson_overview(
+        &self,
+        Parameters(args): Parameters<OverviewArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let dir = self.output_dir.clone();
+        run_structured(move || {
+            let path = holder_path(&dir, &args.filename)?;
+            let report = crate::scan_epson_overview_at(
+                args.location.as_deref(),
+                &path,
+                args.resolution_ppi.unwrap_or(DEFAULT_OVERVIEW_PPI),
+            )?;
+            Ok(serde_json::json!({"filename": args.filename, "report": report}))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Inspect an original Epson slide holder overview in the configured output directory. Return suggestions for positions 1 through 12, left to right from the top row. Ask the operator to check uncertain positions. No scanner is needed.",
+        annotations(read_only_hint = true)
+    )]
+    async fn inspect_slides(
+        &self,
+        Parameters(args): Parameters<InspectSlidesArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let dir = self.output_dir.clone();
+        run_structured(move || {
+            let source = overview_input(&dir, &args.filename)?;
+            let positions = crate::holder::inspect_slides(&source)?;
+            Ok(serde_json::json!({"filename": args.filename, "positions": positions}))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Export individual verified RGB16 TIFFs from an original Epson slide holder overview. Supply the operator's confirmed slots in filename order. Omitting slots selects occupied positions only and stops if any position needs review. Existing files are preserved. No scanner is needed.",
+        annotations(destructive_hint = false, idempotent_hint = false)
+    )]
+    async fn export_slides(
+        &self,
+        Parameters(args): Parameters<ExportSlidesArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let dir = self.output_dir.clone();
+        run_structured(move || {
+            let first = args.validate(&dir)?;
+            let source = overview_input(&dir, &args.filename)?;
+            crate::holder::export_slides(&source, &dir, &args.prefix, first, args.slots.as_deref())
+                .map(slide_payload)
+        })
+        .await
+    }
+
+    #[tool(
         description = "Scan a 35 mm filmstrip at 1250 ppi, save each verified RGB16 frame and advance between frames. Set infrared to true to require an IR image in every TIFF at focus 1. At index 0, optical scans search for the first image from the leader using up to two extra full steps and limited fine adjustments. The run stops on errors or uncertain alignment. Supervise the scanner. The film can leave the rollers, especially with until_stop.",
         annotations(destructive_hint = true, idempotent_hint = false)
     )]
@@ -332,7 +581,7 @@ impl Server {
             pending.await.unwrap();
             return tool_result(Ok(()));
         }
-        let result = tokio::task::spawn_blocking(move || {
+        run_structured(move || {
             if control.stop_requested() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -351,27 +600,9 @@ impl Server {
                 },
             };
             let outcome = crate::series::scan_strip(&scanner, plan, &control, || {})?;
-            let last = outcome
-                .last_saved
-                .as_ref()
-                .and_then(|(path, _)| path.file_name())
-                .and_then(|name| name.to_str());
-            Ok(serde_json::json!({
-                "completed": control.completed(),
-                "last_filename": last,
-                "stop": outcome.stop
-            }))
+            Ok(strip_payload(control.completed(), outcome))
         })
         .await
-        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let stopped = result
-            .as_ref()
-            .is_ok_and(|payload| !payload["stop"].is_null());
-        let mut reply = tool_result(result)?;
-        if stopped {
-            reply.is_error = Some(true);
-        }
-        Ok(reply)
     }
 
     #[tool(
@@ -482,10 +713,247 @@ pub fn serve(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     pub(super) struct PendingCapture {
         pub control: Arc<crate::series::Control>,
         pub finish: tokio::sync::oneshot::Sender<()>,
+    }
+
+    fn local_server(dir: &Path) -> Server {
+        Server {
+            output_dir: dir.canonicalize().unwrap(),
+            tool_router: Server::tool_router(),
+            strip_probe: None,
+        }
+    }
+
+    #[test]
+    fn slide_tool_schemas_advertise_only_confirmed_resolutions_and_basename_arguments() {
+        let router = Server::tool_router();
+        let spec = |name| serde_json::to_value(router.get(name).unwrap()).unwrap();
+        let scan = spec("scan_epson_overview");
+        let schema = &scan["inputSchema"];
+        assert_eq!(schema["required"], json!(["filename"]));
+        assert_eq!(
+            schema["properties"]["resolution_ppi"]["enum"],
+            json!([150, 300])
+        );
+        assert_eq!(schema["properties"]["resolution_ppi"]["default"], 150);
+        assert_eq!(schema["additionalProperties"], false);
+        let inspect = spec("inspect_slides");
+        assert_eq!(inspect["annotations"]["readOnlyHint"], true);
+        assert_eq!(
+            inspect["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        let export = spec("export_slides");
+        let schema = &export["inputSchema"];
+        assert_eq!(schema["required"], json!(["filename", "prefix"]));
+        assert_eq!(schema["additionalProperties"], false);
+        let slots = &schema["properties"]["slots"];
+        assert_eq!(slots["uniqueItems"], true);
+        assert_eq!(slots["minItems"], 1);
+        assert_eq!(slots["maxItems"], 12);
+        assert_eq!(slots["items"]["minimum"], 1);
+        assert_eq!(slots["items"]["maximum"], 12);
+        assert!(
+            serde_json::from_value::<ExportSlidesArgs>(
+                json!({"filename":"test.tiff","folder":"elsewhere","prefix":"Slide"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn slide_export_validates_the_whole_selection_before_opening_a_file() {
+        let dir = Path::new("captures");
+        let mut args: ExportSlidesArgs =
+            serde_json::from_value(json!({"filename":"fixture.tiff","prefix":"Slide"})).unwrap();
+        assert_eq!(args.validate(dir).unwrap(), 1);
+        assert!(args.slots.is_none());
+        for slots in [vec![], vec![0], vec![13], vec![1, 2, 1], (1..=13).collect()] {
+            args.slots = Some(slots);
+            assert!(args.validate(dir).is_err());
+        }
+        args.slots = Some(vec![12, 3]);
+        args.first_number = Some(0);
+        assert!(args.validate(dir).is_err());
+        args.first_number = Some(27);
+        assert_eq!(args.validate(dir).unwrap(), 27);
+        for prefix in [
+            "../other",
+            "other/sub",
+            "C:\\other",
+            "test:stream",
+            ".hidden",
+        ] {
+            args.prefix = prefix.into();
+            assert!(args.validate(dir).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overview_input_rejects_all_symlinks_and_replaced_directories() {
+        use std::{fs, os::unix::fs::symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().canonicalize().unwrap().join("authorized");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("original.tif");
+        fs::write(&file, b"synthetic").unwrap();
+        symlink(&file, folder.join("link.tif")).unwrap();
+        assert!(overview_input(&folder, "link.tif").is_err());
+        assert_eq!(overview_input(&folder, "original.tif").unwrap(), file);
+        let moved = tmp.path().join("moved");
+        fs::rename(&folder, &moved).unwrap();
+        symlink(&moved, &folder).unwrap();
+        assert!(overview_input(&folder, "original.tif").is_err());
+        assert!(holder_path(&folder, "new.tif").is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn holder_tools_reject_non_originals_and_forbidden_paths_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = local_server(tmp.path());
+        std::fs::create_dir(tmp.path().join("directory.tif")).unwrap();
+        crate::export_replay(&tmp.path().join("replay.tiff")).unwrap();
+        for name in [
+            "replay.tiff",
+            "directory.tif",
+            "../outside.tiff",
+            "C:\\outside.tif",
+        ] {
+            let reply = server
+                .inspect_slides(Parameters(InspectSlidesArgs {
+                    filename: name.into(),
+                }))
+                .await
+                .unwrap();
+            assert_eq!(reply.is_error, Some(true));
+        }
+        let reply = server
+            .scan_epson_overview(Parameters(OverviewArgs {
+                location: None,
+                filename: "../outside.tiff".into(),
+                resolution_ppi: Some(150),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(reply.is_error, Some(true));
+        let reply = server
+            .export_slides(Parameters(ExportSlidesArgs {
+                filename: "replay.tiff".into(),
+                prefix: "Slide".into(),
+                first_number: None,
+                slots: Some(vec![1]),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(reply.is_error, Some(true));
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 2);
+    }
+
+    fn synthetic_overview(path: &Path) {
+        let profile = epson_v850::controls::holder_overview_profiles()[0];
+        let recipe = crate::recipes::Recipe {
+            driver_version: "0.3.0-dev.1".into(),
+            firmware: "1.11".into(),
+            carrier: crate::Carrier::EpsonHolder,
+            resolution_ppi: profile.resolution_ppi,
+            width: profile.geometry.width,
+            height: profile.geometry.height,
+            strip_focus: None,
+            crop_um: None,
+            device: Some(crate::recipes::DeviceSettings::EpsonOverview(profile)),
+        };
+        let mut description = "Synthetic Epson holder fixture. No scanner was used.".to_owned();
+        crate::recipes::append_request(&mut description, &recipe).unwrap();
+        let samples = vec![0; (recipe.width * recipe.height * 3) as usize];
+        let frame = scanner_interface::RawFrame::new(recipe.width, recipe.height, samples).unwrap();
+        crate::write_verified_tiff(
+            &frame,
+            path,
+            crate::FrameOrigin::Derived {
+                kind: "synthetic-holder",
+                description: &description,
+                dpi: Some(recipe.resolution_ppi),
+                shading: None,
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slide_inspection_and_partial_export_keep_only_filenames_in_mcp_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = local_server(tmp.path());
+        synthetic_overview(&tmp.path().join("original.tif"));
+        let result = server
+            .inspect_slides(Parameters(InspectSlidesArgs {
+                filename: "original.tif".into(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(false));
+        let positions = &result.structured_content.unwrap()["positions"];
+        assert_eq!(positions.as_array().unwrap().len(), 12);
+        assert_eq!(positions[0]["occupancy"], "review");
+        let args = |slots| {
+            Parameters(ExportSlidesArgs {
+                filename: "original.tif".into(),
+                prefix: "Slides".into(),
+                first_number: Some(u32::MAX),
+                slots,
+            })
+        };
+        let automatic = server.export_slides(args(None)).await.unwrap();
+        assert_eq!(automatic.is_error, Some(true));
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 1);
+        let partial = server.export_slides(args(Some(vec![9, 2]))).await.unwrap();
+        assert_eq!(partial.is_error, Some(true));
+        let payload = partial.structured_content.unwrap();
+        assert_eq!(payload["completed"], 1);
+        assert_eq!(payload["saved"][0]["slot"], 9);
+        assert_eq!(payload["saved"][0]["filename"], "Slides - 4294967295.tiff");
+        assert!(payload["saved"][0].get("path").is_none());
+        assert!(payload["stop"].as_str().unwrap().contains("slot 2"));
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn strip_messages_distinguish_operator_checks_from_ordinary_stops() {
+        use crate::series::{FilmCheck, Outcome, Stop};
+        let reply = |stop| {
+            structured_result(Ok(strip_payload(
+                3,
+                Outcome {
+                    last_saved: Some(("private-folder/Slide - 003.tiff".into(), 3)),
+                    stop,
+                },
+            )))
+        };
+        let result = reply(Some(Stop::CheckFilm(FilmCheck::ClearFilm { index: 4 })));
+        assert_eq!(result.is_error, Some(true));
+        let payload = result.structured_content.unwrap();
+        assert_eq!(payload["last_filename"], "Slide - 003.tiff");
+        assert_eq!(payload["stop"]["check_film"]["reason"], "clear_film");
+        let message = payload["message"].as_str().unwrap();
+        assert!(message.contains("index 4") && message.contains("before any further advance"));
+        for stop in [
+            Stop::Cancelled,
+            Stop::Failed("Cannot open /private/file".into()),
+        ] {
+            let result = reply(Some(stop));
+            assert_eq!(result.is_error, Some(true));
+            assert!(!serde_json::to_string(&result).unwrap().contains("private"));
+        }
+        let complete = reply(None);
+        assert_eq!(complete.is_error, Some(false));
+        assert!(complete.structured_content.unwrap()["message"].is_null());
     }
 
     #[tokio::test(flavor = "current_thread")]

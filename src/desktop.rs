@@ -1,6 +1,7 @@
 mod app_update;
 mod capture_preview;
 mod density;
+mod focus_compare;
 mod folder;
 mod frame_editor;
 mod packages;
@@ -9,6 +10,7 @@ mod retouch;
 mod ribbon;
 mod series;
 mod settings;
+mod slides;
 mod start;
 mod theme;
 
@@ -80,6 +82,9 @@ enum Operation {
     },
     CaptureReady(Box<capture_preview::Ready>),
     SeriesFinished(series::Outcome),
+    FocusCompared(Box<focus_compare::ResultFrame>),
+    SlideOverview(PathBuf, slides::Names),
+    SlidesExported(silvercraft::holder::Outcome),
     RepairReady(Box<retouch::ResultFrame>),
     Paired(PathBuf),
     RepairedCopy(PathBuf),
@@ -408,6 +413,8 @@ struct Workspace {
     operation: Option<Receiver<io::Result<Operation>>>,
     series: Option<Arc<series::Control>>,
     series_setup: Option<series::Setup>,
+    slides: slides::Panel,
+    focus_compare: Option<focus_compare::Dialog>,
     capture_infrared: bool,
     texture: TextureHandle,
     histogram: Histogram,
@@ -521,6 +528,8 @@ impl Workspace {
             operation: None,
             series: None,
             series_setup: None,
+            slides: slides::Panel::default(),
+            focus_compare: None,
             capture_infrared: false,
             frame: Arc::new(frame),
             repair: retouch::Panel::default(),
@@ -597,6 +606,7 @@ impl Workspace {
             .and_then(|folder| project_frames(&folder).map(|files| (folder, files)))
         {
             Ok((folder, files)) => {
+                self.focus_compare = None;
                 self.status = format!("{} folder frames", files.len());
                 let saved_settings = folder::FolderSettings::read(&folder);
                 if self
@@ -607,6 +617,8 @@ impl Workspace {
                     self.folder_settings.resolution_ppi = None;
                     self.folder_settings.scan_area = None;
                     self.folder_settings.slide_exposure_percent = None;
+                    self.folder_settings.manual_focus = None;
+                    self.focus_input = 1;
                 }
                 self.folder = Some(folder);
                 self.files = files;
@@ -614,10 +626,9 @@ impl Workspace {
                     self.picking_device = false;
                     self.mode = Mode::Inspect;
                 }
-                if let Some(path) = self.files.first().cloned() {
-                    self.open_file(ctx, path);
-                } else if matches!(self.source, FrameSource::File(_)) {
+                if self.files.is_empty() && matches!(self.source, FrameSource::File(_)) {
                     self.source = FrameSource::Empty;
+                    self.slides = slides::Panel::default();
                     self.saved_recipe = None;
                     self.frame_carrier = None;
                     self.repair = retouch::Panel::default();
@@ -634,6 +645,9 @@ impl Workspace {
                     Err(error) => {
                         self.status = format!("Could not load {}: {error}", folder::FILE_NAME)
                     }
+                }
+                if let Some(path) = self.files.first().cloned() {
+                    self.open_existing(ctx, path);
                 }
             }
             Err(error) => self.status = format!("Could not open {}: {error}", folder.display()),
@@ -698,6 +712,12 @@ impl Workspace {
     fn source_label(&self) -> &'static str {
         match self.source {
             FrameSource::File(_) if self.histogram.synthetic => "Synthetic TIFF",
+            FrameSource::File(_) if self.slides.overview.is_some() => {
+                "Epson holder overview · TIFF"
+            }
+            FrameSource::File(_) if slides::is_slides(self.saved_recipe.as_ref()) => {
+                "Epson holder crop · TIFF"
+            }
             FrameSource::File(_) => match self.frame_carrier {
                 Some(Carrier::EpsonReflective) => "Epson paper · TIFF",
                 Some(Carrier::EpsonHolder) => "Epson dry holder · TIFF",
@@ -799,19 +819,19 @@ impl Workspace {
                 self.load_capture(ctx, path);
             }
             Ok(Operation::CaptureReady(ready)) => self.install_capture(ctx, *ready),
+            Ok(Operation::SlideOverview(path, names)) => {
+                self.status = format!("Saved {}", display_name(&path));
+                self.slides.pending = Some((path.clone(), names));
+                self.load_capture(ctx, path);
+            }
+            Ok(Operation::SlidesExported(result)) => self.finish_slides(result),
+            Ok(Operation::FocusCompared(result)) => self.finish_focus_compare(*result),
             Ok(Operation::SeriesFinished(outcome)) => {
                 let Some(control) = self.series.take() else {
                     return;
                 };
                 self.reported_focus = None;
-                let saved = series::progress(&control);
-                self.status = match outcome.stop {
-                    None => format!("Series complete · {saved}"),
-                    Some(series::Stop::Cancelled) => format!("Series stopped · {saved}"),
-                    Some(series::Stop::Failed(error)) => {
-                        format!("Series stopped · {saved}. {error}")
-                    }
-                };
+                self.status = series::summary(control.completed(), control.total, &outcome);
                 if let Some((path, number)) = outcome.last_saved {
                     self.folder_settings.next_number = number.saturating_add(1);
                     self.load_capture(ctx, path);
@@ -861,6 +881,7 @@ impl Workspace {
                 self.frame = Arc::new(frame);
                 self.repair = retouch::Panel::default();
                 self.source = FrameSource::Preview;
+                self.slides = slides::Panel::default();
                 self.saved_recipe = None;
                 self.frame_carrier = Some(carrier);
                 self.invert_preview = self.preferences.invert_frame(self.frame_carrier);
@@ -881,13 +902,13 @@ impl Workspace {
                 error,
             }) => {
                 self.refresh_project();
-                if let Some(selected) = selected {
-                    self.open_file(ctx, selected);
-                }
                 self.status = error.map_or_else(
                     || format!("Updated {count} frame(s)"),
                     |error| format!("Updated {count} frame(s). Stopped: {error}"),
                 );
+                if let Some(selected) = selected {
+                    self.open_existing(ctx, selected);
+                }
             }
             Ok(Operation::Inventory(candidates)) => {
                 self.inventory_loaded = true;
@@ -895,9 +916,16 @@ impl Workspace {
                 self.status.clear();
             }
             Ok(Operation::Connected(scanner)) => {
+                self.focus_compare = None;
                 let scanner = *scanner;
                 self.invalidate_preview();
                 let refreshed = self.connecting.is_none();
+                if self.scanner.as_ref().is_some_and(|old| {
+                    old.location != scanner.location || old.model != scanner.model
+                }) {
+                    self.folder_settings.manual_focus = None;
+                    self.focus_input = 1;
+                }
                 if self.scanner.as_ref().is_some_and(|old| {
                     old.family != scanner.family
                         || old.is_mounted_slide() != scanner.is_mounted_slide()
@@ -959,6 +987,7 @@ impl Workspace {
             return;
         }
         self.source = FrameSource::Replay;
+        self.slides = slides::Panel::default();
         self.saved_recipe = None;
         self.frame_carrier = None;
         self.analog_date = None;
@@ -974,7 +1003,7 @@ impl Workspace {
     }
 
     fn proof_label(&self) -> &'static str {
-        if positive_original(self.frame_carrier) {
+        if positive_original(self.frame_carrier) || slides::is_slides(self.saved_recipe.as_ref()) {
             "Inverted proof"
         } else {
             "Positive proof"
@@ -1003,6 +1032,7 @@ impl Workspace {
             self.actual_size = prefs.actual_pixels;
         }
         if !positive_original(self.frame_carrier)
+            && !slides::is_slides(self.saved_recipe.as_ref())
             && self.preferences.positive_preview != prefs.positive_preview
         {
             self.invert_preview = prefs.positive_preview;
@@ -1053,21 +1083,24 @@ impl Workspace {
             .unwrap_or(&[1250]);
         ScanOptions {
             infrared: self.capture_infrared,
-            resolution_ppi: self
-                .folder_settings
-                .resolution_ppi
-                .filter(|value| resolutions.contains(value))
-                .unwrap_or_else(|| {
-                    if self.scanner.as_ref().is_some_and(|s| s.is_mounted_slide())
-                        && self.folder_settings.slide_exposure_percent == Some(125)
-                    {
-                        1250
-                    } else {
-                        self.scanner
-                            .as_ref()
-                            .map_or(1250, ScannerSelection::standard_ppi)
-                    }
-                }),
+            resolution_ppi: if self.capture_infrared {
+                1250
+            } else {
+                self.folder_settings
+                    .resolution_ppi
+                    .filter(|value| resolutions.contains(value))
+                    .unwrap_or_else(|| {
+                        if self.scanner.as_ref().is_some_and(|s| s.is_mounted_slide())
+                            && self.folder_settings.slide_exposure_percent == Some(125)
+                        {
+                            1250
+                        } else {
+                            self.scanner
+                                .as_ref()
+                                .map_or(1250, ScannerSelection::standard_ppi)
+                        }
+                    })
+            },
             area: if self.capture_infrared {
                 None
             } else {
@@ -1130,6 +1163,7 @@ impl Workspace {
 
     fn can_start_series(&self) -> bool {
         self.can_capture()
+            && self.scan_options().resolution_ppi == 1250
             && self.folder.is_some()
             && self
                 .strip_scanner()
@@ -1145,6 +1179,14 @@ impl Workspace {
     fn capture_focus(&self) -> Option<u8> {
         if self.capture_infrared {
             return Some(1);
+        }
+        if let Some(scanner) = self.strip_scanner()
+            && self.scan_options().resolution_ppi == 5000
+        {
+            return recipes::strip_focus_5000(
+                scanner.high_resolution_strip_focuses(),
+                self.folder_settings.manual_focus,
+            );
         }
         // A saved strip focus remains available when the operator reloads a strip.
         self.strip_scanner()
@@ -1303,7 +1345,9 @@ impl Workspace {
     }
 
     fn export(&mut self) {
-        if !matches!(self.source, FrameSource::File(_) | FrameSource::Replay) {
+        if self.operation.is_some()
+            || !matches!(self.source, FrameSource::File(_) | FrameSource::Replay)
+        {
             return;
         }
         let path = rfd::FileDialog::new()
@@ -1456,7 +1500,7 @@ impl SilverCraft {
                             ui.close();
                             self.tabs[self.active].open_dialog(ui.ctx());
                         }
-                        if ui.button("Save RGB16 TIFF…").clicked() {
+                        if ui.add_enabled(self.tabs[self.active].operation.is_none(), egui::Button::new("Save RGB16 TIFF…")).clicked() {
                             ui.close();
                             self.tabs[self.active].export();
                         }
@@ -1754,6 +1798,7 @@ impl Workspace {
                     ui.separator();
                     self.position_and_focus(ui);
                 }
+                self.focus_compare_action(ui);
             }
             Mode::Inspect => {
                 ribbon::group(ui, "Magnification", 159.0, |ui| {
@@ -1821,23 +1866,17 @@ impl Workspace {
             }
             Mode::Repair => self.repair_actions(ui),
             Mode::Export => ribbon::group(ui, "Output", 168.0, |ui| {
-                let can_export = matches!(self.source, FrameSource::File(_) | FrameSource::Replay);
+                let can_export = self.operation.is_none()
+                    && matches!(self.source, FrameSource::File(_) | FrameSource::Replay);
                 if ribbon::action(ui, Icon::Save, "Save TIFF…", can_export, false).clicked() {
                     self.export();
                 }
-                if ribbon::action(
-                    ui,
-                    Icon::Save,
-                    "Save DNG…",
-                    can_export && self.operation.is_none(),
-                    false,
-                )
-                .clicked()
-                {
+                if ribbon::action(ui, Icon::Save, "Save DNG…", can_export, false).clicked() {
                     self.export_dng(ui.ctx());
                 }
             }),
         }
+        self.slide_actions(ui);
     }
 
     fn sources(&mut self, ui: &mut Ui) {
@@ -1940,6 +1979,7 @@ impl Workspace {
                 });
             }
             if let Some(area) = &mut self.folder_settings.scan_area {
+                ui.small("SilverCraft crops after the scanner reads the entire selected field.");
                 egui::Grid::new("capture-roi-fields").show(ui, |ui| {
                     for (label, value, minimum) in [
                         ("Left", &mut area.x_um, 0.0),
@@ -2331,7 +2371,7 @@ fn gate_message(carrier: Carrier) -> Option<(&'static str, &'static str)> {
         )),
         Carrier::RestartRequired => Some((
             "Scanner restart required",
-            "Film status 0x4d. Once idle, restart the scanner, check the strip and reconnect.",
+            "Film status 0x4d. When idle, clear the left exit before restarting. The scanner can eject the strip. Reload, reconnect and check alignment.",
         )),
         Carrier::StripStarting => Some((
             "Film gate starting",
@@ -2549,6 +2589,8 @@ impl eframe::App for SilverCraft {
         }
         if self.tabs[self.active].frame_editor.is_none()
             && self.tabs[self.active].series_setup.is_none()
+            && self.tabs[self.active].focus_compare.is_none()
+            && self.tabs[self.active].slides.dialog.is_none()
             && !self.settings.is_open()
         {
             self.shortcuts(ui.ctx());
@@ -2581,6 +2623,8 @@ impl eframe::App for SilverCraft {
         }
         self.tabs[self.active].show_frame_editor(ui.ctx());
         self.tabs[self.active].show_series_setup(ui.ctx());
+        self.tabs[self.active].show_slides(ui.ctx());
+        self.tabs[self.active].show_focus_compare(ui.ctx());
     }
 }
 

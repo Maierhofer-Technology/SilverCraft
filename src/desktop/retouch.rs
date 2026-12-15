@@ -834,7 +834,7 @@ mod tests {
         let archive = std::fs::read(&path).unwrap();
         let ctx = egui::Context::default();
         let mut tab = Workspace::new(&ctx, super::super::settings::Preferences::default());
-        tab.open_file(&ctx, path.clone());
+        tab.open_test_file(&ctx, path.clone());
         tab.apply_repair(&ctx, run_recipe(&path, &tab.frame, None));
         let click = |tab: &mut Workspace, label: &str| {
             let mut draw = |events| {
@@ -990,7 +990,7 @@ mod tests {
         let sidecar = silvercraft::repair::sidecar_path(&path);
         std::fs::write(&sidecar, b"invalid").unwrap();
         let mut tab = Workspace::new(&ctx, super::super::settings::Preferences::default());
-        tab.open_file(&ctx, path.clone());
+        tab.open_test_file(&ctx, path.clone());
         tab.apply_repair(&ctx, run_recipe(&path, &tab.frame, None));
         assert!(!tab.repair.loaded && tab.repair.load_error.is_some());
         tab.load_repairs(&ctx);
@@ -998,7 +998,7 @@ mod tests {
         assert!(tab.operation.is_none());
         assert_eq!(std::fs::read(&sidecar).unwrap(), b"invalid");
         std::fs::remove_file(sidecar).unwrap();
-        tab.open_file(&ctx, path.clone());
+        tab.open_test_file(&ctx, path.clone());
         tab.apply_repair(&ctx, run_recipe(&path, &tab.frame, None));
         assert!(tab.repair.loaded && tab.repair.load_error.is_none());
     }
@@ -1011,7 +1011,7 @@ mod tests {
         silvercraft::export_replay(&path).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let mut tab = Workspace::new(&ctx, super::super::settings::Preferences::default());
-        tab.open_file(&ctx, path.clone());
+        tab.open_test_file(&ctx, path.clone());
         tab.repair.loaded = true;
         let start = pos2(200.0, 200.0);
         let end = pos2(540.0, 325.0);

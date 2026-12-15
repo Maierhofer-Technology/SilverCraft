@@ -18,7 +18,7 @@ pub use geometry::{
 #[cfg(feature = "device")]
 pub use native::{
     capture_configured_at, capture_holder_150ppi, capture_holder_300ppi, capture_holder_at,
-    identify_at,
+    capture_holder_overview_at, identify_at,
 };
 pub use planning::{
     BedRect, CaptureAvailability, FilmMount, FilmPolarity, PixelRect, PlanError, ScanChannels,

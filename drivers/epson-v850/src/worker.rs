@@ -11,6 +11,7 @@ pub enum Command {
     Identify,
     Capture { resolution_ppi: u32 },
     CaptureConfigured { settings: Settings },
+    CaptureHolderOverview { resolution_ppi: u32 },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -72,7 +73,10 @@ pub use device::run;
 #[cfg(feature = "device")]
 mod device {
     use super::*;
-    use crate::{WORKER_PROTOCOL, capture_configured_at, identify_at};
+    use crate::{
+        WORKER_PROTOCOL, capture_configured_at, capture_holder_at, capture_holder_overview_at,
+        identify_at,
+    };
     use scanner_interface::RawFrame;
     use std::io::{BufRead, Write};
 
@@ -89,7 +93,7 @@ mod device {
                 "Unsupported Epson driver protocol version.",
             ));
         }
-        let settings = match request.operation {
+        let (resolution_ppi, frame) = match request.operation {
             Command::Identify => {
                 return Ok((
                     Reply::Identity {
@@ -98,18 +102,24 @@ mod device {
                     None,
                 ));
             }
-            Command::Capture { resolution_ppi } => Settings {
+            Command::Capture { resolution_ppi } => (
                 resolution_ppi,
-                ..Settings::default()
-            },
-            Command::CaptureConfigured { settings } => settings,
+                capture_holder_at(request.location, resolution_ppi)?,
+            ),
+            Command::CaptureConfigured { settings } => (
+                settings.resolution_ppi,
+                capture_configured_at(request.location, settings)?,
+            ),
+            Command::CaptureHolderOverview { resolution_ppi } => (
+                resolution_ppi,
+                capture_holder_overview_at(request.location, resolution_ppi)?,
+            ),
         };
-        let frame = capture_configured_at(request.location, settings)?;
         Ok((
             Reply::Capture {
                 width: frame.width(),
                 height: frame.height(),
-                resolution_ppi: settings.resolution_ppi,
+                resolution_ppi,
             },
             Some(frame),
         ))
@@ -192,6 +202,35 @@ mod device {
                 let input = format!("{payload}\n");
                 let mut output = Vec::new();
                 run(input.as_bytes(), &mut output).unwrap();
+                assert!(
+                    decode_reply(&output)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(message)
+                );
+            }
+        }
+
+        #[test]
+        fn overview_rejects_unverified_resolution_and_caller_geometry_before_usb() {
+            for (operation, message) in [
+                (
+                    serde_json::json!({"command":"capture_holder_overview","resolution_ppi":600}),
+                    "No verified Epson holder overview",
+                ),
+                (
+                    serde_json::json!({"command":"capture_holder_overview","resolution_ppi":150,"x":1}),
+                    "Invalid Epson driver request",
+                ),
+                (
+                    serde_json::json!({"command":"capture_holder_overview","resolution_ppi":150,"source":"reflective"}),
+                    "Invalid Epson driver request",
+                ),
+            ] {
+                let payload =
+                    serde_json::json!({"protocol":1,"location":"invalid","operation":operation});
+                let mut output = Vec::new();
+                run(format!("{payload}\n").as_bytes(), &mut output).unwrap();
                 assert!(
                     decode_reply(&output)
                         .unwrap_err()

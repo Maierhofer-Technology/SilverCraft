@@ -2,7 +2,7 @@
 use super::{
     Carrier, FilmProof, FrameSource, Histogram, Operation, RawFrame, ShadingCalibration,
     TextureHandle, Workspace, display_name, egui, open_rgb16_tiff_with_shading, project_frames,
-    retouch,
+    retouch, settings::Preferences, slides,
 };
 use std::{
     io,
@@ -32,15 +32,27 @@ struct Opened {
     analog_date: Option<String>,
     carrier: Option<Carrier>,
     synthetic: bool,
+    overview: Option<io::Result<slides::Overview>>,
     pub(super) recipe: Option<silvercraft::recipes::Recipe>,
 }
 
 impl Opened {
     fn read(path: &Path) -> io::Result<Self> {
+        if !path.metadata()?.is_file() {
+            return Err(io::Error::other("Open a regular TIFF file."));
+        }
+        let recipe = silvercraft::recipes::read_tiff_request(path);
+        let fingerprint = slides::is_slides(recipe.as_ref()).then(|| slides::fingerprint(path));
         let (frame, shading) = open_rgb16_tiff_with_shading(path)?;
+        let overview = fingerprint
+            .filter(|_| {
+                recipe.as_ref().is_some_and(|r| {
+                    r.crop_um.is_none() && (frame.width(), frame.height()) == (r.width, r.height)
+                })
+            })
+            .map(|hash| slides::Overview::read(path, hash?, &frame));
         // A saved request records the original medium even when a different
         // scanner is active. Older slide captures only have the carrier marker.
-        let recipe = silvercraft::recipes::read_tiff_request(path);
         let carrier = recipe
             .as_ref()
             .map(|request| request.carrier)
@@ -51,8 +63,13 @@ impl Opened {
             analog_date: silvercraft::metadata::analog_date(path),
             carrier,
             synthetic: silvercraft::is_synthetic_tiff(path),
+            overview,
             recipe,
         })
+    }
+
+    fn invert(&self, preferences: Preferences) -> bool {
+        !slides::is_slides(self.recipe.as_ref()) && preferences.invert_frame(self.carrier)
     }
 }
 
@@ -72,6 +89,22 @@ fn stride(frame: &RawFrame, limit: usize) -> usize {
 }
 
 impl Workspace {
+    #[cfg(test)]
+    pub(super) fn open_test_file(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.open_file(ctx, path);
+        let Operation::CaptureReady(ready) = self
+            .operation
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(45))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("Expected an opened TIFF.")
+        };
+        self.install_capture(ctx, *ready);
+    }
+
     pub(super) fn preview_step(ctx: &egui::Context, frame: &RawFrame) -> usize {
         stride(frame, texture_limit(ctx))
     }
@@ -89,38 +122,39 @@ impl Workspace {
         self.density.clear_sample();
         self.analog_date = file.analog_date;
         self.source = FrameSource::File(path);
+        self.install_slides(file.overview);
     }
 
     pub(super) fn open_file(&mut self, ctx: &egui::Context, path: PathBuf) {
-        match Opened::read(&path) {
-            Ok(file) => {
-                let preview = Self::prepare_preview(
-                    &file.frame,
-                    self.preferences.invert_frame(file.carrier),
-                    file.shading.as_ref(),
-                    Self::preview_step(ctx, &file.frame),
-                );
-                self.status = format!("Opened {}", display_name(&path));
-                self.install_file(ctx, path, file, preview);
-            }
-            Err(error) => self.status = format!("Could not open {}: {error}", path.display()),
-        }
+        self.status = display_name(&path).to_owned();
+        self.open_existing(ctx, path);
+    }
+
+    pub(super) fn open_existing(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.slides.dialog = None;
+        self.queue_capture(ctx, path, None, false);
     }
 
     pub(super) fn load_capture(&mut self, ctx: &egui::Context, path: PathBuf) {
-        self.queue_capture(ctx, path, None);
+        self.queue_capture(ctx, path, None, true);
     }
 
-    fn queue_capture(&mut self, ctx: &egui::Context, path: PathBuf, loaded: Option<Opened>) {
+    fn queue_capture(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        loaded: Option<Opened>,
+        refresh: bool,
+    ) {
         let limit = texture_limit(ctx);
         let preferences = self.preferences;
-        let folder = if loaded.is_none() {
-            self.folder.clone()
-        } else {
-            None
-        };
+        let folder = self.folder.clone().filter(|_| refresh);
         let summary = self.status.clone();
-        let progress = format!("{summary} · Preparing preview…");
+        let progress = if self.slides.pending.is_some() {
+            format!("{summary} · Checking holder positions…")
+        } else {
+            format!("{summary} · Preparing preview…")
+        };
         self.start_operation(ctx, &progress, move || {
             let files = folder.map(|folder| project_frames(&folder));
             // A full 2400 ppi frame alone is over 300 MiB. Serialize these
@@ -129,7 +163,7 @@ impl Workspace {
             let _guard = PREPARING.lock().unwrap_or_else(|error| error.into_inner());
             let result = loaded.map_or_else(|| Opened::read(&path), Ok).map(|file| {
                 let step = stride(&file.frame, limit);
-                let invert = preferences.invert_frame(file.carrier);
+                let invert = file.invert(preferences);
                 let preview =
                     Self::prepare_preview(&file.frame, invert, file.shading.as_ref(), step);
                 (file, preview)
@@ -154,7 +188,7 @@ impl Workspace {
         }
         match ready.result {
             Ok((file, preview)) => {
-                if preview.proof.0.is_some() != self.preferences.invert_frame(file.carrier)
+                if preview.proof.0.is_some() != file.invert(self.preferences)
                     || preview
                         .image
                         .size
@@ -164,15 +198,18 @@ impl Workspace {
                     // A change during decoding must never install a stale proof.
                     // Move the original samples back without copying or rereading.
                     drop(preview);
-                    self.queue_capture(ctx, ready.path, Some(file));
+                    self.queue_capture(ctx, ready.path, Some(file), false);
                     return;
                 }
                 self.install_file(ctx, ready.path, file, preview);
             }
-            Err(error) => self.status.push_str(&format!(
-                " · Could not open {}: {error}",
-                ready.path.display()
-            )),
+            Err(error) => {
+                self.slides.pending = None;
+                self.status.push_str(&format!(
+                    " · Could not open {}: {error}",
+                    ready.path.display()
+                ));
+            }
         }
     }
 }
@@ -299,10 +336,10 @@ mod tests {
         tab.sync_preview(&ctx);
         assert!(tab.histogram.synthetic);
         assert_eq!(tab.histogram.measurements.channels[2].at_full, 1);
-        tab.open_file(&ctx, path.clone());
+        tab.open_test_file(&ctx, path.clone());
         assert_eq!(tab.frame_carrier, Some(Carrier::MountedSlide));
         assert!(!tab.invert_preview && tab.proof.0.is_none());
-        tab.open_file(&ctx, negative);
+        tab.open_test_file(&ctx, negative);
         assert_eq!(tab.frame_carrier, None);
         assert!(tab.invert_preview && tab.proof.0.is_some());
         assert_eq!(std::fs::read(path).unwrap(), bytes);
@@ -338,11 +375,11 @@ mod tests {
         tab.invert_preview = true;
         tab.sync_preview(&ctx);
         assert_eq!(tab.display_label(), "Inverted proof");
-        tab.open_file(&ctx, paper.clone());
+        tab.open_test_file(&ctx, paper.clone());
         assert!(!tab.invert_preview && tab.proof.0.is_none());
         assert_eq!(tab.display_label(), "Reflective");
         assert_eq!(std::fs::read(paper).unwrap(), bytes);
-        tab.open_file(&ctx, film);
+        tab.open_test_file(&ctx, film);
         assert!(tab.saved_recipe.is_none() && tab.frame_carrier.is_none());
         assert_eq!(tab.display_label(), "Positive proof");
     }
@@ -365,6 +402,7 @@ mod tests {
                     before_scan: 2,
                     requested: 2,
                     after_scan: Some(3),
+                    same_strip_index: true,
                     matched_before_and_after: false,
                     warning: Some("Check focus".into()),
                 }),

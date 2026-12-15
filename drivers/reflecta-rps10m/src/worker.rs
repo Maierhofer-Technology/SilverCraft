@@ -4,7 +4,7 @@ use crate::{acquisition, film_transport::FilmDirection, transport::Scanner};
 use crate::{
     acquisition::CurrentFrame,
     calibration::ShadingCalibration,
-    controls::{Settings, geometry},
+    controls::{Settings, geometry, high_resolution_strip_capabilities},
     focus::{FocusStatus, FocusVerification},
 };
 use scanner_interface::RawFrame;
@@ -30,8 +30,12 @@ pub const E3_EMPTY_STATUS: [u8; 8] = [0, 0, 0xe3, 0, 0x50, 0, 0, 7];
 pub const E3_17_MOUNTED_STATUS: [u8; 8] = [0, 0, 0xe3, 0, 0x50, 0, 1, 0x17];
 pub const E3_17_MOUNTED_AFTER_SCAN_STATUS: [u8; 8] = [0, 0, 0xe3, 3, 0x50, 0, 1, 0x17];
 pub const E3_17_EMPTY_STATUS: [u8; 8] = [0, 0, 0xe3, 0, 0x50, 0, 0, 0x17];
+/// Observed at relative index zero only, before focus or movement.
+const INSERTED_STRIP_07: [u8; 8] = [0, 0, 0, 0, 30, 0, 0x0d, 7];
+/// The same strip after one focus request at the original relative index.
+const FOCUSED_STRIP_07: [u8; 8] = [0, 0, 0, 1, 30, 0, 0x0d, 7];
 /// A newly inserted strip after the E3/17 slide session. No later index implied.
-const INSERTED_STRIP_17: [u8; 8] = [0, 0, 0, 0, 30, 0, 0x0d, 0x17];
+pub(crate) const INSERTED_STRIP_17: [u8; 8] = [0, 0, 0, 0, 30, 0, 0x0d, 0x17];
 /// The same strip after an explicit focus request of 1, at relative index 0.
 const FOCUSED_STRIP_17: [u8; 8] = [0, 0, 0, 1, 30, 0, 0x0d, 0x17];
 /// A loaded strip reported this unsettled state after restart.
@@ -56,7 +60,11 @@ pub fn is_mounted_slide(status: &[u8; 8]) -> bool {
 pub fn is_empty_gate(status: &[u8; 8]) -> bool {
     matches!(
         *status,
-        EMPTY_STATUS | EMPTY_AFTER_SCAN_STATUS | E3_EMPTY_STATUS | E3_17_EMPTY_STATUS
+        EMPTY_STATUS
+            | EMPTY_AFTER_SCAN_STATUS
+            | E3_EMPTY_STATUS
+            | E3_17_EMPTY_STATUS
+            | [0, 0, 4, 3, 30, 0, 0x24, 0]
     )
 }
 
@@ -69,13 +77,71 @@ pub fn requires_restart(status: &[u8; 8]) -> bool {
 /// The index is relative. Bits 0 and 2 indicate medium and strip carrier. The
 /// remaining measured flags vary independently with the strip position.
 pub fn is_loaded_strip(status: &[u8; 8]) -> bool {
-    matches!(*status, INSERTED_STRIP_17 | FOCUSED_STRIP_17)
-        || matches!(status, [0, 0, _, focus, 30, 0, flags, 0 | 1] if *focus <= 30 && flags & !0x38 == 0x05)
+    matches!(
+        *status,
+        INSERTED_STRIP_07 | FOCUSED_STRIP_07 | INSERTED_STRIP_17 | FOCUSED_STRIP_17
+    ) || matches!(status, [0, 0, _, focus, 30, 0, flags, 0 | 1] if *focus <= 30 && flags & !0x38 == 0x05)
+}
+
+/// Observed on the last full exposure of two differently cut strips. The
+/// film is still loaded and can be imaged. Do not infer a remaining count.
+pub fn possible_strip_end(status: &[u8; 8]) -> bool {
+    is_loaded_strip(status) && status[6] == 0x35
 }
 
 /// Relative index only when the complete status matches a settled strip.
 pub fn settled_strip_index(status: &[u8; 8]) -> Option<u8> {
     is_loaded_strip(status).then_some(status[2])
+}
+
+/// Only this exact idle state is eligible for the separate 5,000 ppi
+/// strip operation. No other focus, index, or flag combination is implied.
+pub fn high_resolution_strip_index(status: &[u8; 8]) -> Option<u8> {
+    (*status == INSERTED_STRIP_17).then_some(status[2])
+}
+
+pub fn validate_high_resolution_strip(expected_index: u8, focus: u8) -> io::Result<()> {
+    if expected_index != INSERTED_STRIP_17[2]
+        || !high_resolution_strip_capabilities()
+            .focus_positions
+            .contains(&focus)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The 5000 ppi strip profile requires the measured starting index and explicit focus 1 or 8.",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_high_resolution_focus(
+    expected_index: u8,
+    focus: u8,
+    reading: Option<&FocusVerification>,
+) -> io::Result<()> {
+    validate_high_resolution_strip(expected_index, focus)?;
+    let before = FocusStatus {
+        current: focus,
+        minimum: 1,
+        maximum: 30,
+        relative_index: expected_index,
+    };
+    let after = FocusStatus {
+        current: 0,
+        ..before
+    };
+    if !reading.is_some_and(|f| {
+        f.requested == focus
+            && f.before_scan == before
+            && f.after_scan.as_ref() == Ok(&after)
+            && f.release_warning.is_none()
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The high-resolution strip readback did not confirm the requested focus, index and release.",
+        ));
+    }
+    Ok(())
 }
 
 /// Recognize only the legacy protocol 1 busy response to a read-only DD request.
@@ -104,6 +170,11 @@ pub enum Command {
     /// One RGB16 + IR16 strip capture at the measured fixed settings.
     #[serde(deserialize_with = "without_arguments")]
     CaptureInfraredStrip,
+    /// One RGB16 exposure at the manually selected focus on a stationary strip.
+    CaptureHighResolutionStrip {
+        expected_index: u8,
+        focus: u8,
+    },
     /// Explicit controls are checked against the installed worker's capabilities.
     CaptureConfigured {
         mounted_slide: bool,
@@ -190,14 +261,38 @@ struct Shading {
 
 impl Capture {
     pub fn decode(self, plane: &[u8]) -> io::Result<CurrentFrame> {
-        if (self.width, self.height) != geometry(self.dpi)? {
-            return Err(io::Error::other(
-                "The driver returned an unsupported image geometry.",
-            ));
-        }
         if self.dpi != 1250 && (self.shading.is_none() || self.focus.is_some()) {
             return Err(io::Error::other(
                 "Expected calibrated mounted slide data without strip focus.",
+            ));
+        }
+        self.decode_samples(plane)
+    }
+
+    /// Keep a focused strip distinct from a mounted slide of identical geometry.
+    pub fn decode_high_resolution_strip(
+        self,
+        plane: &[u8],
+        expected_index: u8,
+        focus: u8,
+    ) -> io::Result<CurrentFrame> {
+        if self.dpi != high_resolution_strip_capabilities().settings.resolution_ppi
+            || self.infrared_samples.is_some()
+            || self.shading.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected a calibrated 5000 ppi strip frame with only RGB16 samples.",
+            ));
+        }
+        verify_high_resolution_focus(expected_index, focus, self.focus.as_ref())?;
+        self.decode_samples(plane)
+    }
+
+    fn decode_samples(self, plane: &[u8]) -> io::Result<CurrentFrame> {
+        if (self.width, self.height) != geometry(self.dpi)? {
+            return Err(io::Error::other(
+                "The driver returned an unsupported image geometry.",
             ));
         }
         let shading = self
@@ -333,6 +428,13 @@ fn handle(request: Request<'_>) -> io::Result<(Reply, Option<RawFrame>)> {
     {
         settings.validate(mounted_slide, focus)?;
     }
+    if let Command::CaptureHighResolutionStrip {
+        expected_index,
+        focus,
+    } = request.operation
+    {
+        validate_high_resolution_strip(expected_index, focus)?;
+    }
     if let Command::NudgeFrom { steps, .. } = request.operation {
         crate::film_nudge::require_step_count(steps)?;
     }
@@ -386,6 +488,14 @@ fn handle(request: Request<'_>) -> io::Result<(Reply, Option<RawFrame>)> {
         Command::Capture { focus } => {
             return acquisition::capture_current_frame_with_focus(scanner, focus)
                 .map(capture_reply);
+        }
+        Command::CaptureHighResolutionStrip {
+            expected_index,
+            focus,
+        } => {
+            let frame = acquisition::capture_high_resolution_strip(scanner, expected_index, focus)?;
+            verify_high_resolution_focus(expected_index, focus, frame.focus.as_ref())?;
+            return Ok(capture_reply(frame));
         }
         Command::CaptureInfraredStrip => {
             return acquisition::capture_infrared_strip(scanner).map(capture_reply);
@@ -442,6 +552,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn last_image_is_loaded_and_distinct_from_the_ejected_strip() {
+        for index in [4, 5] {
+            for focus in [0, 1, 8, 30] {
+                let current = [0, 0, index, focus, 30, 0, 0x35, 0];
+                assert_eq!(settled_strip_index(&current), Some(index));
+                assert!(possible_strip_end(&current));
+                assert!(!is_empty_gate(&current));
+                for flags in [0x05, 0x0d, 0x1d, 0x15, 0x24, 0x4d] {
+                    let mut other = current;
+                    other[6] = flags;
+                    assert!(!possible_strip_end(&other));
+                }
+            }
+        }
+        let empty = [0, 0, 4, 3, 30, 0, 0x24, 0];
+        assert!(is_empty_gate(&empty));
+        assert!(!possible_strip_end(&empty));
+        assert!(!is_loaded_strip(&empty));
+        assert!(!is_empty_gate(&[0, 0, 5, 3, 30, 0, 0x24, 0]));
+    }
+
+    #[test]
     fn strip_classification_excludes_other_known_gates_and_unsettled_flags() {
         for raw in [
             MOUNTED_STATUS,
@@ -458,25 +590,30 @@ mod tests {
     }
 
     #[test]
-    fn strip_with_final_byte_17_requires_the_exact_observed_profile() {
-        let observed = [0, 0, 0, 0, 30, 0, 0x0d, 0x17];
-        assert_eq!(settled_strip_index(&observed), Some(0));
-        assert!(!is_mounted_slide(&observed));
-        assert!(!is_empty_gate(&observed));
-        for index in 0..7 {
-            for value in 0..=u8::MAX {
-                let mut other = observed;
-                other[index] = value;
-                assert_eq!(
-                    is_loaded_strip(&other),
-                    other == observed || other == [0, 0, 0, 1, 30, 0, 0x0d, 0x17]
-                );
+    fn special_strip_readings_require_the_exact_observed_profiles() {
+        let readings = [
+            [0, 0, 0, 0, 30, 0, 0x0d, 7],
+            [0, 0, 0, 1, 30, 0, 0x0d, 7],
+            [0, 0, 0, 0, 30, 0, 0x0d, 0x17],
+            [0, 0, 0, 1, 30, 0, 0x0d, 0x17],
+        ];
+        for observed in readings {
+            assert_eq!(settled_strip_index(&observed), Some(0));
+            assert!(!is_mounted_slide(&observed));
+            assert!(!is_empty_gate(&observed));
+            for index in 0..observed.len() {
+                for value in 0..=u8::MAX {
+                    let mut other = observed;
+                    other[index] = value;
+                    // Replacing the final byte alone can restore a legacy profile.
+                    let legacy = index == 7 && matches!(value, 0 | 1);
+                    assert_eq!(
+                        settled_strip_index(&other),
+                        (legacy || readings.contains(&other)).then_some(0),
+                        "{other:02x?}"
+                    );
+                }
             }
-        }
-        for tail in [7, 0x16, 0x18] {
-            let mut other = observed;
-            other[7] = tail;
-            assert_eq!(settled_strip_index(&other), None);
         }
     }
 
@@ -624,6 +761,175 @@ mod tests {
             assert!(
                 serde_json::from_slice::<Request>(&line).is_err(),
                 "{operation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_resolution_strip_profile_and_wire_are_independent_of_existing_controls() {
+        let profile = high_resolution_strip_capabilities();
+        assert_eq!(
+            serde_json::to_value(profile).unwrap(),
+            serde_json::json!({
+                "profile_version":1,
+                "settings":{"resolution_ppi":5000,"bits_per_channel":16,"channels":"rgb","relative_exposure_percent":100},
+                "focus_positions":[1,8]
+            })
+        );
+        for focus in [1, 8] {
+            assert!(profile.settings.validate(false, Some(focus)).is_err());
+            let operation = Command::CaptureHighResolutionStrip {
+                expected_index: 0,
+                focus,
+            };
+            let mut wire = serde_json::to_value(operation).unwrap();
+            assert_eq!(
+                wire,
+                serde_json::json!({"command":"capture_high_resolution_strip","expected_index":0,"focus":focus})
+            );
+            for field in ["expected_index", "focus"] {
+                let mut missing = wire.clone();
+                missing.as_object_mut().unwrap().remove(field);
+                assert!(serde_json::from_value::<Command>(missing).is_err());
+            }
+            wire["settings"] = serde_json::to_value(profile.settings).unwrap();
+            assert!(serde_json::from_value::<Command>(wire).is_err());
+        }
+        let measured = [0, 0, 0, 0, 30, 0, 0x0d, 0x17];
+        for i in 0..8 {
+            for value in 0..=u8::MAX {
+                let mut other = measured;
+                other[i] = value;
+                assert_eq!(
+                    high_resolution_strip_index(&other),
+                    (other == measured).then_some(0)
+                );
+            }
+        }
+        for f in 0..=u8::MAX {
+            assert_eq!(
+                validate_high_resolution_strip(0, f).is_ok(),
+                matches!(f, 1 | 8)
+            );
+            assert_eq!(validate_high_resolution_strip(f, 1).is_ok(), f == 0);
+        }
+    }
+
+    #[cfg(feature = "device")]
+    #[test]
+    fn high_resolution_strip_refuses_invalid_requests_before_usb() {
+        for (expected_index, focus) in [(0, 0), (0, 2), (0, 9), (0, 30), (1, 8), (5, 1)] {
+            let request = Request {
+                protocol: PROTOCOL,
+                location: "invalid",
+                operation: Command::CaptureHighResolutionStrip {
+                    expected_index,
+                    focus,
+                },
+            };
+            let err = handle(request).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert!(err.to_string().contains("5000 ppi"));
+        }
+    }
+
+    #[test]
+    fn high_resolution_strip_reply_requires_focus_and_exact_postcheck() {
+        for focus in [1, 8] {
+            let before = FocusStatus {
+                current: focus,
+                minimum: 1,
+                maximum: 30,
+                relative_index: 0,
+            };
+            let after = FocusStatus {
+                current: 0,
+                ..before
+            };
+            let valid = FocusVerification {
+                requested: focus,
+                before_scan: before,
+                after_scan: Ok(after),
+                release_warning: None,
+            };
+            assert!(verify_high_resolution_focus(0, focus, Some(&valid)).is_ok());
+            let header = |reading| Capture {
+                width: 7101,
+                height: 4784,
+                dpi: 5000,
+                focus: reading,
+                infrared_samples: None,
+                shading: Some(Shading {
+                    targets: [1.; 3],
+                    columns: vec![[1.; 3]; 7101],
+                }),
+            };
+            assert!(
+                header(Some(valid.clone()))
+                    .decode(&[])
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("mounted slide")
+            );
+            for bad in [
+                None,
+                Some(FocusVerification {
+                    requested: 9,
+                    ..valid.clone()
+                }),
+                Some(FocusVerification {
+                    before_scan: after,
+                    ..valid.clone()
+                }),
+                Some(FocusVerification {
+                    after_scan: Ok(before),
+                    ..valid.clone()
+                }),
+                Some(FocusVerification {
+                    after_scan: Ok(FocusStatus {
+                        relative_index: 1,
+                        ..after
+                    }),
+                    ..valid.clone()
+                }),
+                Some(FocusVerification {
+                    after_scan: Err("failed".into()),
+                    ..valid.clone()
+                }),
+                Some(FocusVerification {
+                    release_warning: Some("failed".into()),
+                    ..valid.clone()
+                }),
+            ] {
+                assert!(
+                    header(bad)
+                        .decode_high_resolution_strip(&[], 0, focus)
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("readback")
+                );
+            }
+            for omit in [true, false] {
+                let mut c = header(Some(valid.clone()));
+                if omit {
+                    c.shading = None;
+                } else {
+                    c.infrared_samples = Some(7101 * 4784);
+                }
+                assert!(
+                    c.decode_high_resolution_strip(&[], 0, focus)
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("calibrated")
+                );
+            }
+            assert!(
+                header(Some(valid))
+                    .decode_high_resolution_strip(&[0; 2], 0, focus)
+                    .is_err()
             );
         }
     }

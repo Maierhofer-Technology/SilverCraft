@@ -2,6 +2,15 @@
 use super::{Carrier, FrameSource, RichText, Ui, Workspace, egui, section, theme};
 use silvercraft::recipes::{DeviceSettings, Recipe};
 
+/// Keep saved 1,250 ppi positions out of the stricter single-frame profile.
+pub(super) fn strip_focus_5000(available: Option<[u8; 2]>, requested: Option<u8>) -> Option<u8> {
+    (available == Some([1, 8])).then_some(if requested == Some(8) { 8 } else { 1 })
+}
+
+fn strip_resolution(ppi: u32, infrared: bool, high: bool) -> bool {
+    ppi == 1250 || (ppi == 5000 && high && !infrared)
+}
+
 fn epson_source_picker(ui: &mut Ui, current: Carrier) -> Carrier {
     let mut selected = current;
     section(ui, "Scan source");
@@ -80,12 +89,19 @@ impl Workspace {
             }
         };
         let options = self.scan_options();
-        let mut ppi = options.resolution_ppi;
+        let strip = scanner.carrier == Carrier::FilmStrip;
+        let resolutions = scanner.capture_resolutions();
+        let high_focuses = scanner.high_resolution_strip_focuses();
+        let high = strip && resolutions.contains(&5000) && high_focuses == Some([1, 8]);
+        let mut ppi = if strip && options.infrared {
+            1250
+        } else {
+            options.resolution_ppi
+        };
         let mut exposure = options.slide_exposure_percent.unwrap_or(100);
         let previous_focus = self.capture_focus();
         let mut focus = previous_focus;
         let exposures = scanner.slide_exposures();
-        let resolutions = scanner.capture_resolutions();
         let is_standard = ppi == standard
             && exposure == 100
             && focus.is_none()
@@ -107,7 +123,9 @@ impl Workspace {
                 ui.small("Reflective area · 113.79 × 165.27 mm");
                 ui.small("The scan starts at the marked corner of the glass.");
             } else if resolutions.len() > 1 {
-                let mut values = resolutions.to_vec();
+                let mut values: Vec<_> = resolutions.iter().copied()
+                    .filter(|&value| !strip || strip_resolution(value, options.infrared, high))
+                    .collect();
                 values.sort_unstable();
                 ui.label("Scan resolution");
                 egui::ComboBox::from_id_salt("recipe-resolution")
@@ -146,23 +164,44 @@ impl Workspace {
             } else if scanner.is_mounted_slide() && !exposures.is_empty() {
                 ui.small("Standard RGB exposure · 100%");
             }
-            if scanner.supports_infrared() {
+            if strip && !high && self.folder_settings.resolution_ppi == Some(5000) {
+                ui.small("This connection has no verified 5,000 ppi strip profile. Check the selected resolution.");
+            }
+            if scanner.supports_infrared() && ppi == 1250 {
                 ui.checkbox(&mut infrared, "Include infrared");
                 if infrared {
                     ui.small("RGB16 + IR16 in one TIFF · Full frame · Focus 1 · Exposure 100%");
                     ui.small("Applies to this session. Previous crop and focus settings are suspended.");
+                    if high {
+                        ui.small("Clear Include infrared to select 5,000 ppi.");
+                    }
                 }
             }
-            if scanner.capabilities.manual_focus && !infrared && !options.infrared {
+            if strip && ppi == 5000 {
+                if high && let Some(mut position) = strip_focus_5000(high_focuses, self.folder_settings.manual_focus) {
+                    ui.strong("Manual focus");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut position, 1, "1");
+                        ui.selectable_value(&mut position, 8, "8");
+                    });
+                    focus = Some(position);
+                    ui.small("Only 1 and 8 are available. Other focus settings default to 1.");
+                    ui.small("A full RGB scan can take several minutes and needs over 200 MB, even with a software crop.");
+                    if scanner.supports_infrared() {
+                        ui.small("Select 1,250 ppi to include infrared.");
+                    }
+                } else {
+                    ui.colored_label(p.error, "Choose a verified strip resolution.");
+                }
+            } else if scanner.capabilities.manual_focus && !infrared && !options.infrared {
                 let mut manual = focus.is_some();
                 if ui.checkbox(&mut manual,"Manual focus").changed() {
                     focus = manual.then_some(self.focus_input.clamp(1,30));
                 }
                 if let Some(position) = &mut focus {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::DragValue::new(position).range(1..=30));
-                        ui.small("1–30");
-                    });
+                    ui.spacing_mut().slider_width = (ui.available_width() - 70.).clamp(48., 260.);
+                    ui.add(egui::Slider::new(position, 1..=30).integer().show_value(true))
+                        .on_hover_text("Drag the slider or click the number to type a focus position.");
                     ui.small("Applied on the next scan.");
                 }
             }
@@ -184,6 +223,16 @@ impl Workspace {
                     self.folder_settings.scan_area = None;
                 }
                 self.folder_settings.resolution_ppi = Some(ppi);
+                if strip
+                    && ppi == 5000
+                    && high
+                    && focus == Some(1)
+                    && !matches!(self.folder_settings.manual_focus, Some(1 | 8))
+                {
+                    self.status =
+                        "5,000 ppi selected · Manual focus set to 1. Only 1 and 8 are available."
+                            .into();
+                }
             }
             if exposure != options.slide_exposure_percent.unwrap_or(100) {
                 self.folder_settings.slide_exposure_percent = (exposure != 100).then_some(exposure);
@@ -192,6 +241,7 @@ impl Workspace {
             if scanner.capabilities.manual_focus
                 && !infrared
                 && !options.infrared
+                && (!strip || strip_resolution(ppi, false, high))
                 && focus != self.folder_settings.manual_focus
             {
                 self.folder_settings.manual_focus = focus;
@@ -282,6 +332,12 @@ fn details(ui: &mut Ui, recipe: &Recipe) {
                 ));
                 ui.small("The archive keeps native IR samples. Automatic repair checks alignment for this frame.");
             }
+            DeviceSettings::ReflectaHighResolutionStrip(_) => {
+                ui.label("High-resolution RGB strip scan");
+                if let Some(position) = recipe.strip_focus {
+                    ui.small(format!("Requested focus {position} · Relative units"));
+                }
+            }
             DeviceSettings::Reflecta(_) => {
                 ui.label(format!("Strip focus {}", recipe.strip_focus.unwrap_or(1)));
                 ui.small("Device position in relative units.");
@@ -298,6 +354,10 @@ fn details(ui: &mut Ui, recipe: &Recipe) {
                         profile.geometry.x, profile.geometry.y
                     ));
                 }
+            }
+            DeviceSettings::EpsonOverview(_) => {
+                ui.small("Dry film holder · full overview");
+                ui.small("Dimensions describe the original holder scan.");
             }
         }
     }
@@ -320,6 +380,24 @@ fn details(ui: &mut Ui, recipe: &Recipe) {
 mod tests {
     use super::*;
     use crate::desktop::settings::Preferences;
+
+    #[test]
+    fn high_resolution_strips_accept_only_verified_rgb_focus_choices() {
+        assert_eq!(strip_focus_5000(None, Some(1)), None);
+        assert_eq!(strip_focus_5000(Some([1, 7]), Some(1)), None);
+        assert_eq!(strip_focus_5000(Some([1, 8]), None), Some(1));
+        for value in 0..=31 {
+            let expected = if value == 8 { 8 } else { 1 };
+            assert_eq!(strip_focus_5000(Some([1, 8]), Some(value)), Some(expected));
+        }
+        for infrared in [false, true] {
+            for high in [false, true] {
+                assert!(strip_resolution(1250, infrared, high));
+                assert!(!strip_resolution(2500, infrared, high));
+                assert_eq!(strip_resolution(5000, infrared, high), high && !infrared);
+            }
+        }
+    }
 
     #[test]
     fn paper_and_holder_can_be_selected_in_a_narrow_panel() {
